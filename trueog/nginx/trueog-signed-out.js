@@ -1,35 +1,55 @@
-/* TrueOG (2026-11-15): WeKan's version of Gitea's "Signed out of Staff-Auth" page.
+/* TrueOG (2026-11-15, reworked 2026-12-06): WeKan's version of Gitea's "Signed out of Staff-Auth" page.
  *
  * Served by nginx at /trueog-signed-out.js (live copy /var/www/trueog-wekan/signed-out.js) and loaded on every WeKan
  * page through the sub_filter in wekan.conf. WeKan signs in only through Staff-Auth; when that sign-in ends
- * (Staff-Auth logout, staff access changed), trueog-wekan-authwatch ends the WeKan sessions and the open tab falls
- * back to WeKan's sign-in page. This script remembers that the browser was signed in and, the first time the sign-in
- * page appears after that, explains what happened, once. Afterwards the signed-out site behaves normally.
+ * (Staff-Auth logout, staff access changed), trueog-wekan-authwatch ends the WeKan sessions. This script explains
+ * what happened, once; afterwards the signed-out site behaves normally.
  *
- * Detection: Meteor keeps the session in localStorage "Meteor.loginToken". While it is there this script sets
- * "trueog.wekan.signedIn"; when the sign-in page (.auth-layout) shows without a token and that marker is set, the
- * marker is cleared (so the message shows only once) and the message is shown. WeKan would redirect to Staff-Auth on
- * its own (one automatic try per tab, flag "wekan-oidc-auto-redirect-pending" in sessionStorage); setting that flag
- * keeps the message on screen. "Sign in with Staff-Auth" clears the flag and reloads, so WeKan's own redirect runs.
+ * Detection: WeKan 13.06 keeps its session in an HttpOnly cookie, which the page cannot read, so this script asks
+ * Meteor (window.Package.meteor.Meteor.userId()). While someone is signed in it sets "trueog.wekan.signedIn" in
+ * localStorage. The message shows when, for SETTLE_MS, nobody is signed in and either
+ *   - this tab was signed in (an open tab that is signed out would otherwise keep an empty board), or
+ *   - WeKan shows its sign-in page (.auth-layout) while the marker is set: the session ended while no tab was open,
+ * and then the server confirms that this browser has no session (/_accounts/cookie/refresh answers 204 or 401; a page
+ * load resumes the session from the cookie, slowly on a poor network). If it answers that the browser still has one,
+ * this page stops asking (until someone signs in here) and lets WeKan redirect again. Showing the message clears the
+ * marker, so it shows once.
+ * WeKan's own Sign Out (Meteor's Accounts.logout, wrapped below) clears the marker and stops this script in that tab:
+ * it ends on Staff-Auth's "Logged out" page, which explains it already. WeKan sends a signed-out sign-in page to
+ * Staff-Auth by itself (one automatic try per tab, flag "wekan-oidc-auto-redirect-pending" in sessionStorage, cleared
+ * by WeKan at its next sign-in); setting that flag keeps the message on screen.
  */
 (function () {
   "use strict";
   var MARKER = "trueog.wekan.signedIn";
   var REDIRECT_FLAG = "wekan-oidc-auto-redirect-pending";
-  var shown = false;
+  var SETTLE_MS = 1500;
+  var signedInHere = false;   // someone was signed in while this page was open
+  var endedBefore = false;    // the sign-in page showed while the marker was set
+  var ownSignOut = false;     // WeKan's Sign Out is running
+  var asking = false;         // waiting for the server's answer
+  var settled = false;        // the server said this browser still has a session: stop asking
+  var since = 0;              // when the signed-out state was first seen
+  var overlay = null;         // the message while it is on screen
 
-  function get(store, key) { try { return store.getItem(key); } catch (e) { return null; } }
-  function set(store, key, value) { try { store.setItem(key, value); } catch (e) { /* storage blocked */ } }
-  function del(store, key) { try { store.removeItem(key); } catch (e) { /* storage blocked */ } }
+  // Storage access itself throws when the browser blocks this site's data
+  function get(store, key) { try { return window[store].getItem(key); } catch (e) { return null; } }
+  function set(store, key, value) { try { window[store].setItem(key, value); } catch (e) { /* storage blocked */ } }
+  function del(store, key) { try { window[store].removeItem(key); } catch (e) { /* storage blocked */ } }
 
-  function hasLoginToken() {
-    try {
-      for (var i = 0; i < localStorage.length; i++) {
-        var k = localStorage.key(i);
-        if (k && k.indexOf("Meteor.loginToken") === 0 && k.indexOf("Expires") < 0 && localStorage.getItem(k)) return true;
-      }
-    } catch (e) { /* storage blocked */ }
-    return false;
+  function pkg(name) { return window.Package && window.Package[name]; }
+
+  // Meteor.logout and AccountsTemplates.logout both call Accounts.logout.
+  function watchOwnSignOut() {
+    var accounts = pkg("accounts-base") && pkg("accounts-base").Accounts;
+    if (!accounts || accounts.trueogSignOutWatched || typeof accounts.logout !== "function") return;
+    var original = accounts.logout;
+    accounts.logout = function () {
+      ownSignOut = true;
+      del("localStorage", MARKER);
+      return original.apply(this, arguments);
+    };
+    accounts.trueogSignOutWatched = true;
   }
 
   function el(tag, attrs, text) {
@@ -40,16 +60,17 @@
   }
 
   function showMessage() {
-    shown = true;
-    var overlay = el("div", { id: "trueog-signed-out", role: "dialog", "aria-modal": "true", "aria-labelledby": "trueog-signed-out-title" });
+    overlay = el("div", { id: "trueog-signed-out", role: "dialog", "aria-modal": "true", "aria-labelledby": "trueog-signed-out-title" });
     var card = el("div", { "class": "trueog-so-card" });
     card.appendChild(el("h2", { id: "trueog-signed-out-title" }, "Signed out of Staff-Auth"));
     card.appendChild(el("p", {}, "Your Staff-Auth sign-in has ended: you logged out of Staff-Auth or another TrueOG app, or your staff access changed. Sign in with Staff-Auth again to continue."));
     var actions = el("p", { "class": "trueog-so-actions" });
     var signIn = el("button", { type: "button", "class": "trueog-so-primary" }, "Sign in with Staff-Auth");
-    signIn.addEventListener("click", function () { del(sessionStorage, REDIRECT_FLAG); location.reload(); });
+    // The sign-in page, where WeKan's own redirect to Staff-Auth runs again
+    signIn.addEventListener("click", function () { del("sessionStorage", REDIRECT_FLAG); location.assign("/sign-in"); });
     var dismiss = el("button", { type: "button", "class": "trueog-so-secondary" }, "Continue without signing in");
-    dismiss.addEventListener("click", function () { overlay.remove(); });
+    // This page as a signed-out visitor sees it (a tab signed out while open still shows the empty board)
+    dismiss.addEventListener("click", function () { location.reload(); });
     actions.appendChild(signIn);
     actions.appendChild(dismiss);
     card.appendChild(actions);
@@ -69,24 +90,53 @@
       "#trueog-signed-out .trueog-so-secondary{background:transparent;border:1px solid #8c959f;color:inherit}" +
       "#trueog-signed-out .trueog-so-small{font-size:.875rem;opacity:.8;margin:0}" +
       "@media (prefers-color-scheme:dark){#trueog-signed-out .trueog-so-card{background:#22272e;color:#e6edf3}}";
-    document.head.appendChild(style);
+    overlay.appendChild(style);
     document.body.appendChild(overlay);
     signIn.focus();
   }
 
+  function meteor() { return pkg("meteor") && pkg("meteor").Meteor; }
+
   function check() {
-    if (hasLoginToken()) { set(localStorage, MARKER, "1"); return; }
-    if (shown || get(localStorage, MARKER) !== "1" || !document.querySelector(".auth-layout")) return;
-    del(localStorage, MARKER);        // once: the next signed-out visit behaves normally
-    set(sessionStorage, REDIRECT_FLAG, "1");  // keep WeKan from redirecting away from the message
-    showMessage();
+    watchOwnSignOut();
+    var m = meteor();
+    // During WeKan's own Sign Out Meteor keeps the user id until the server answers: do not mark again
+    if (!m || ownSignOut) return;
+    if (m.userId()) {
+      signedInHere = true;
+      endedBefore = false;
+      settled = false;
+      since = 0;
+      set("localStorage", MARKER, "1");
+      if (overlay) { overlay.remove(); overlay = null; }  // signed in after all
+      return;
+    }
+    if (overlay || asking || settled || m.loggingIn()) { since = 0; return; }
+    if (!endedBefore && get("localStorage", MARKER) === "1" && document.querySelector(".auth-layout")) endedBefore = true;
+    if (!signedInHere && !endedBefore) { since = 0; return; }
+    // Hold WeKan's automatic redirect while waiting; a sign-in that still completes clears the flag
+    set("sessionStorage", REDIRECT_FLAG, "1");
+    if (!since) since = Date.now();
+    if (Date.now() - since < SETTLE_MS) return;
+    asking = true;
+    fetch("/_accounts/cookie/refresh", { credentials: "same-origin", headers: { Accept: "application/json" } })
+      .then(function (r) { return r.status; }, function () { return 0; })
+      .then(function (status) {
+        asking = false;
+        since = 0;
+        // Still signed in (Meteor resumes, or gave up and a reload signs in): no message, WeKan's redirect allowed
+        if (status === 200) { settled = true; del("sessionStorage", REDIRECT_FLAG); return; }
+        // 204 no session, 401 an ended one; anything else (unsure): look again later
+        if ((status !== 204 && status !== 401) || overlay || ownSignOut || meteor().userId()) return;
+        del("localStorage", MARKER);
+        showMessage();
+      });
   }
 
   function start() {
     check();
+    // The sign-in page appears on a DOM change; WeKan's redirect waits for a server reply, so this runs first
     new MutationObserver(check).observe(document.body, { childList: true, subtree: true });
-    // Meteor drops a rejected token from localStorage without touching the page; poll briefly so the message
-    // appears before WeKan's own redirect (which waits for a server round trip) can take the tab away.
     setInterval(check, 250);
   }
   if (document.body) start(); else document.addEventListener("DOMContentLoaded", start);

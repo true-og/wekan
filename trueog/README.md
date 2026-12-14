@@ -26,14 +26,16 @@ a secret: values that are secret on the server appear as `<placeholders>`. The w
   try per browser tab). WeKan only redirects after its own sign-in page has drawn, so nginx injects a style that keeps
   that page (`.auth-layout`) invisible for 3 seconds; if the redirect did not happen, the button appears.
 - **Sign Out signs out everywhere** (since 2026-11-18). `OAUTH2_LOGOUT_ENDPOINT=/oauth2/sessions/logout`: WeKan's
-  Sign Out (also "Log out everywhere" and deleting your own account) ends the WeKan session, then sends the browser
-  to Staff-Auth's logout, like Gitea's Sign Out. Staff-Auth then signs the person out of itself and every app and shows
-  "Logged out". Sign-outs by `trueog-wekan-authwatch` do not redirect (WeKan runs that hook only for its own
-  sign-out actions). Before, WeKan's Sign Out ended only WeKan and opened the Staff-Auth panel.
-- **"Signed out of Staff-Auth" message.** nginx also loads `/trueog-signed-out.js` on every page. It remembers that
-  the browser was signed in; the first time the sign-in page shows after the sign-in ended, it explains why (same
-  text as Gitea's page) with "Sign in with Staff-Auth" and "Continue without signing in". Once per sign-out; after
-  that the signed-out site behaves normally.
+  Sign Out (also deleting your own account) ends the WeKan session, then sends the browser to Staff-Auth's logout,
+  like Gitea's Sign Out. Staff-Auth then signs the person out of itself and every app and shows "Logged out".
+  Sign-outs by `trueog-wekan-authwatch` do not redirect (WeKan runs that hook only for its own sign-out actions).
+  Before, WeKan's Sign Out ended only WeKan and opened the Staff-Auth panel. The injected style hides the member
+  menu's "Log out everywhere" (since 2026-12-06): Sign Out already ends every session.
+- **"Signed out of Staff-Auth" message.** nginx also loads `/trueog-signed-out.js` on every page. WeKan keeps its
+  session in an HttpOnly cookie, so the script asks Meteor whether someone is signed in. When a sign-in ends (logout
+  in Staff-Auth or another app, staff access changed), an open tab shows the message at once instead of an empty
+  board; otherwise the next visit shows it once, on the sign-in page. Same text as Gitea's page, with "Sign in with
+  Staff-Auth" and "Continue without signing in". WeKan's own Sign Out shows Staff-Auth's "Logged out" page instead.
 - **No passkeys.** WeKan offers passkey sign-in whenever the browser supports WebAuthn. A passkey would let a person
   back in without Staff-Auth, so the server refuses passkey sign-in and adding passkeys (`server/passkeys.js`
   `PASSKEYS_DISABLED`; listing and removing stay), and the injected style hides the button and the Passkeys menu item.
