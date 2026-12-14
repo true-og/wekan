@@ -27,21 +27,24 @@
 // stored token being unchanged (a fresh sign-in in between wins). An account with sessions but no stored token (from
 // before WeKan used Staff-Auth) is signed out too. The person signs in again from the Staff-Auth panel or WeKan's
 // sign-in button. Any Hydra error (or a non-200 answer) changes nothing. Open tabs close at WeKan's next poll.
-// Staff team (operator 2026-12-14: "TheMonsterEric and other staff like them should have the same general permissions
-// as SKBotNL on wekan"): SKBotNL works on the boards shared with the WeKan team TRUEOG_WEKAN_AUTHWATCH_TEAM ("TrueOG
-// Developers"). WeKan shows a team's boards to its members but lets only board members edit them. So every 10 s a
-// linked, unlocked account whose Staff-Auth account is active with a role in TRUEOG_WEKAN_AUTHWATCH_TEAM_ROLES
-// (ADMIN,DEVELOPER: the Staff-Auth roles that may use Gitea) is put in that team and gets the board memberships the
-// team gives, by WeKan's own rules (models/lib/groupBoardMembership.js, #4178): on every unarchived board shared with
-// the team (templates excepted) a new entry with grantedBy ["team:<id>"], or that grant added to (and reactivating) an
-// entry that came from a team; a direct entry (invitation, a board admin's choice) is never touched, nor an entry
-// somebody switched off while it still had this grant (WeKan's REST removal does that). If this service put
-// the account in the team (recorded as trueogTeamSync.teamId) and the account no longer qualifies (other role,
+// Staff teams (operator 2026-12-14: "TheMonsterEric and other staff like them should have the same general permissions
+// as SKBotNL on wekan"; then "Moderators should be able to edit the main kanban board but not Helpers"). Each WeKan
+// team in TRUEOG_WEKAN_AUTHWATCH_TEAMS has its Staff-Auth roles: "TrueOG Developers" (ADMIN, DEVELOPER: the roles that
+// may use Gitea; DiamondBank-OG is shared with it) and "TrueOG Moderators" (ADMIN, DEVELOPER, MODERATOR; the main
+// "Kanban" board is shared with it). WeKan shows a team's boards to its members but lets only board members edit them.
+// So every 10 s a linked, unlocked account whose Staff-Auth account is active with one of a team's roles is put in
+// that team and gets the board memberships the team gives, by WeKan's own rules (models/lib/groupBoardMembership.js,
+// #4178): on every unarchived board shared with the team (templates excepted) a new entry with grantedBy
+// ["team:<id>"], or that grant added to (and reactivating) an entry that came from a team; a direct entry (invitation,
+// a board admin's choice) is never touched, nor an entry somebody switched off while it still had this grant (WeKan's
+// REST removal does that). If this service put the account in a team (recorded in trueogTeamSync.teams with the
+// team's name; before 2026-12-14 one team as trueogTeamSync.teamId) and the account no longer qualifies (other role,
 // deactivated, deleted, locked), it takes that back the same way WeKan does when someone leaves a team: the grant goes
 // from every entry that has it (deactivated when no grant is left; a board admin stays, as a direct member), then the
 // team. Team membership given by hand is never taken away. Two reads of Staff-Auth must agree first; an account whose
 // role reads as malformed is left as it is; more than MAX_LOCKS take-backs in one pass are refused and alerted, like
-// mass locks. A team recorded under another id than the configured team's is taken back before anything is given.
+// mass locks. A recorded team that no configured team accounts for is taken back, and one recorded under a configured
+// name but another id (the team was recreated) goes before the current one is given.
 // Unlike WeKan's own team change, these writes go straight to the database: WeKan's board hooks do not run, so a
 // deactivated member keeps their card memberships, assignments and watches (they can no longer act on the board) and
 // no "removed from board" activity is written.
@@ -84,6 +87,21 @@ export const REASON = 'staff-auth';
 export const BOT_USERNAME = 'staffauth-lockbot';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+// TRUEOG_WEKAN_AUTHWATCH_TEAMS: "Team name=ROLE,ROLE;Other team=ROLE" (a name cannot contain "=" or ";")
+export function parseTeams(text) {
+  const teams = text.split(';').map(x => x.trim()).filter(Boolean).map(x => {
+    const i = x.indexOf('=');
+    const name = i > 0 ? x.slice(0, i).trim() : '';
+    const roles = i > 0 ? x.slice(i + 1).split(/[\s,]+/).filter(Boolean) : [];
+    if (!name || !roles.length) throw new Error(`TRUEOG_WEKAN_AUTHWATCH_TEAMS: "${x}" is not "Team name=ROLE,ROLE"`);
+    return { name, roles };
+  });
+  // No teams would take back every team this service gave; a repeated name would make the decisions alternate
+  if (!teams.length) throw new Error('TRUEOG_WEKAN_AUTHWATCH_TEAMS lists no team');
+  if (new Set(teams.map(t => t.name)).size !== teams.length) throw new Error('TRUEOG_WEKAN_AUTHWATCH_TEAMS repeats a team');
+  return teams;
+}
+
 export function settings(env = process.env) {
   return {
     wekanHome: env.TRUEOG_WEKAN_HOME || '/opt/wekan',
@@ -98,8 +116,7 @@ export function settings(env = process.env) {
     exempt: (env.TRUEOG_WEKAN_AUTHWATCH_EXEMPT ?? '')
       .split(/[\s,]+/).filter(Boolean).map(x => x.toLowerCase()),
     intervalMs: Number(env.TRUEOG_WEKAN_AUTHWATCH_INTERVAL_MS || 1000),
-    team: env.TRUEOG_WEKAN_AUTHWATCH_TEAM || 'TrueOG Developers',
-    teamRoles: (env.TRUEOG_WEKAN_AUTHWATCH_TEAM_ROLES ?? 'ADMIN,DEVELOPER').split(/[\s,]+/).filter(Boolean),
+    teams: parseTeams(env.TRUEOG_WEKAN_AUTHWATCH_TEAMS ?? 'TrueOG Developers=ADMIN,DEVELOPER;TrueOG Moderators=ADMIN,DEVELOPER,MODERATOR'),
     teamEveryMs: Number(env.TRUEOG_WEKAN_AUTHWATCH_TEAM_MS || 10000),
     confirmMs: Number(env.TRUEOG_WEKAN_AUTHWATCH_CONFIRM_MS || 500),
     maxLocks: 2,
@@ -314,7 +331,7 @@ export async function runSignOutPass(ctx) {
   return { signedOut, candidates: confirmed };
 }
 
-// --- staff team: Staff-Auth Admins and Developers work on the team's WeKan boards (see the header) ------------
+// --- staff teams: Staff-Auth roles decide WeKan team and board access (see the header) ------------------------
 const TEAM_PROJECTION = { username: 1, loginDisabled: 1, teams: 1, trueogTeamSync: 1, 'services.oidc.id': 1 };
 const TEMPLATES = ['template-board', 'template-container'];
 const ROLE_FLAGS_OFF = { isAdmin: false, isNoComments: false, isCommentOnly: false, isWorker: false,
@@ -365,42 +382,65 @@ async function applyPlan(boards, boardId, userId, plan, grant) {
   return (await boards.updateOne(selector, update)).modifiedCount === 1;
 }
 
+// The teams this service gave an account: trueogTeamSync.teams [{ teamId, name }], or from before 2026-12-14 one
+// team as trueogTeamSync.teamId (name null: it is the configured team with that id)
+export function recordedTeams(u) {
+  const r = u.trueogTeamSync || {};
+  const list = Array.isArray(r.teams) ? r.teams.filter(t => t && typeof t.teamId === 'string' && t.teamId)
+    .map(t => ({ teamId: t.teamId, name: typeof t.name === 'string' ? t.name : null })) : [];
+  if (typeof r.teamId === 'string' && r.teamId && !list.some(t => t.teamId === r.teamId)) list.push({ teamId: r.teamId, name: null });
+  return list;
+}
+
 // 'yes' | 'no' | null (role unreadable: leave the account as it is)
-function teamDecision(u, staff, s) {
+function teamDecision(u, staff, roles) {
   const sub = subOf(u);
   if (u.loginDisabled === true || staff.get(sub) !== true) return 'no';
   const role = staff.roles.get(sub);
   if (role === null) return null;
-  return s.teamRoles.includes(role) ? 'yes' : 'no';
+  return roles.includes(role) ? 'yes' : 'no';
 }
 
 // What one team pass would change, from two reads of Staff-Auth: give only when both say yes, take back only when
-// both say no. teamBoards: unarchived non-template boards actively shared with the configured team ([] if missing).
-export function decideTeam(users, team, teamBoards, staff, staffAgain, s) {
+// both say no. teams: the configured teams, each with doc (WeKan's team, null if missing) and boards (unarchived
+// non-template boards actively shared with it). A recorded team no configured team accounts for is taken back; so is
+// one recorded under the configured name but another id (the team was recreated), before the current one is given.
+export function decideTeam(users, teams, staff, staffAgain) {
   const give = [], takeBack = [];
+  const ownerOf = r => teams.find(t => (r.name === null ? t.doc && t.doc._id === r.teamId : t.name === r.name));
   for (const u of users.filter(subOf)) {
-    const d1 = teamDecision(u, staff, s), d2 = teamDecision(u, staffAgain, s);
-    const recorded = u.trueogTeamSync?.teamId;
-    if (d1 === 'yes' && d2 === 'yes' && team && typeof recorded === 'string' && recorded && recorded !== team._id) {
-      takeBack.push({ u, teamId: recorded });  // the configured team changed: the old one goes first
-    } else if (d1 === 'yes' && d2 === 'yes' && team) {
-      const join = !(u.teams || []).some(t => t && t.teamId === team._id);
-      const grant = grantOf(team._id);
-      const boards = teamBoards.map(b => ({ board: b, plan: planGain(b.members, u._id, grant) })).filter(x => x.plan.action !== 'none');
-      if (join || boards.length) give.push({ u, join, boards });
-    } else if (d1 === 'no' && d2 === 'no' && typeof recorded === 'string' && recorded) {
-      takeBack.push({ u, teamId: recorded });
+    const recorded = recordedTeams(u);
+    const both = roles => [teamDecision(u, staff, roles), teamDecision(u, staffAgain, roles)];
+    for (const r of recorded.filter(r => !ownerOf(r))) {
+      const [d1, d2] = both([]);
+      if (d1 !== null && d2 !== null) takeBack.push({ u, teamId: r.teamId });
+    }
+    for (const t of teams) {
+      const [d1, d2] = both(t.roles);
+      const mine = recorded.filter(r => ownerOf(r) === t);
+      const old = t.doc ? mine.filter(r => r.teamId !== t.doc._id) : [];
+      if (d1 === 'yes' && d2 === 'yes' && old.length) {
+        for (const r of old) takeBack.push({ u, teamId: r.teamId });
+      } else if (d1 === 'yes' && d2 === 'yes' && t.doc) {
+        const join = !(u.teams || []).some(x => x && x.teamId === t.doc._id);
+        const grant = grantOf(t.doc._id);
+        const boards = t.boards.map(b => ({ board: b, plan: planGain(b.members, u._id, grant) })).filter(x => x.plan.action !== 'none');
+        if (join || boards.length) give.push({ u, team: t, join, boards });
+      } else if (d1 === 'no' && d2 === 'no') {
+        for (const r of mine) takeBack.push({ u, teamId: r.teamId });
+      }
     }
   }
   return { give, takeBack };
 }
 
 // Team first, so WeKan's own setBoardTeams also counts the person for boards shared from now on.
-export async function giveTeam(users, boards, team, g) {
-  const done = [];
+export async function giveTeam(users, boards, g) {
+  const done = [], team = g.team.doc;
   if (g.join) {
     const r = await users.updateOne({ _id: g.u._id, 'services.oidc.id': g.u.services.oidc.id, 'teams.teamId': { $ne: team._id } },
-      { $push: { teams: { teamId: team._id, teamDisplayName: team.teamDisplayName } }, $set: { trueogTeamSync: { teamId: team._id } } });
+      { $push: { teams: { teamId: team._id, teamDisplayName: team.teamDisplayName } },
+        $addToSet: { 'trueogTeamSync.teams': { teamId: team._id, name: g.team.name } } });
     if (r.modifiedCount === 1) done.push(`team "${team.teamDisplayName}"`);
   }
   for (const { board, plan } of g.boards) {
@@ -415,8 +455,11 @@ export async function takeBackTeam(users, boards, t) {
   for (const b of await boards.find({ members: { $elemMatch: { userId: t.u._id, grantedBy: grant } } }, { projection: { title: 1, members: 1 } }).toArray()) {
     if (await applyPlan(boards, b._id, t.u._id, planLoss(b.members, t.u._id, grant), grant)) done.push(`board "${b.title}"`);
   }
-  const r = await users.updateOne({ _id: t.u._id, 'trueogTeamSync.teamId': t.teamId }, { $pull: { teams: { teamId: t.teamId } }, $unset: { trueogTeamSync: '' } });
-  if (r.modifiedCount === 1) done.push('team');
+  const r = await users.updateOne({ _id: t.u._id, 'trueogTeamSync.teams.teamId': t.teamId },
+    { $pull: { teams: { teamId: t.teamId }, 'trueogTeamSync.teams': { teamId: t.teamId } } });
+  const legacy = await users.updateOne({ _id: t.u._id, 'trueogTeamSync.teamId': t.teamId },
+    { $pull: { teams: { teamId: t.teamId } }, $unset: { 'trueogTeamSync.teamId': '' } });
+  if (r.modifiedCount + legacy.modifiedCount > 0) done.push('team');
   return done;
 }
 
@@ -424,25 +467,29 @@ export async function takeBackTeam(users, boards, t) {
 export async function runTeamPass(ctx) {
   const { users, s } = ctx;
   const read = async () => {
-    const team = await ctx.teams.findOne({ teamDisplayName: s.team });
-    const teamBoards = team ? await ctx.boards.find({ archived: { $ne: true }, type: { $nin: TEMPLATES },
-      teams: { $elemMatch: { teamId: team._id, isActive: true } } }, { projection: { title: 1, members: 1 } }).toArray() : [];
-    return [team, teamBoards, await users.find({ 'services.oidc.id': { $exists: true } }, { projection: TEAM_PROJECTION }).toArray()];
+    const teams = [];
+    for (const c of s.teams) {
+      const doc = await ctx.teams.findOne({ teamDisplayName: c.name });
+      const boards = doc ? await ctx.boards.find({ archived: { $ne: true }, type: { $nin: TEMPLATES },
+        teams: { $elemMatch: { teamId: doc._id, isActive: true } } }, { projection: { title: 1, members: 1 } }).toArray() : [];
+      teams.push({ ...c, doc, boards });
+    }
+    return [teams, await users.find({ 'services.oidc.id': { $exists: true } }, { projection: TEAM_PROJECTION }).toArray()];
   };
   const staff = await ctx.readStaffRoles();
-  let [team, teamBoards, linked] = await read();
-  if (!team) {
-    const holders = linked.filter(u => u.trueogTeamSync?.teamId).length;
-    if (holders) ctx.alert(`WeKan team "${s.team}" not found while ${holders} accounts hold a team this service gave: ` +
-      'taking back continues by the recorded team id; nothing is given until the team exists again', 'team');
-    else ctx.note('team', `WeKan team "${s.team}" not found: staff team access not managed`);
+  let [teams, linked] = await read();
+  for (const t of teams.filter(t => !t.doc)) {
+    const holders = linked.filter(u => recordedTeams(u).some(r => r.name === t.name)).length;
+    if (holders) ctx.alert(`WeKan team "${t.name}" not found while ${holders} accounts hold a team this service gave: ` +
+      'taking back continues by the recorded team id; nothing is given until the team exists again', `team:${t.name}`);
+    else ctx.note(`team:${t.name}`, `WeKan team "${t.name}" not found: its staff access is not managed`);
   }
-  let d = decideTeam(linked, team, teamBoards, staff, staff, s);
+  let d = decideTeam(linked, teams, staff, staff);
   if (!d.give.length && !d.takeBack.length) return { ...d, done: [] };
   await sleep(s.confirmMs);
   const staffAgain = await ctx.readStaffRoles();
-  [team, teamBoards, linked] = await read();
-  d = decideTeam(linked, team, teamBoards, staff, staffAgain, s);
+  [teams, linked] = await read();
+  d = decideTeam(linked, teams, staff, staffAgain);
   const done = [];
   if ((d.give.length || d.takeBack.length) && !REVIEWED_WEKAN.includes(ctx.version)) {
     ctx.note('unreviewed-team', `WeKan ${ctx.version} is not in REVIEWED_WEKAN: watching only (team access would change for ` +
@@ -450,15 +497,17 @@ export async function runTeamPass(ctx) {
     return { ...d, done };
   }
   if (!ctx.write) return { ...d, done };
-  if (d.takeBack.length > s.maxLocks && !(ctx.allowMass && ctx.allowMass())) {
-    ctx.alert(`NOT taking the team back from ${d.takeBack.length} accounts at once (limit ${s.maxLocks}): looks like a ` +
+  // Counted by account: one demotion can take back several teams
+  const takeBackAccounts = new Set(d.takeBack.map(t => t.u._id)).size;
+  if (takeBackAccounts > s.maxLocks && !(ctx.allowMass && ctx.allowMass())) {
+    ctx.alert(`NOT taking the team back from ${takeBackAccounts} accounts at once (limit ${s.maxLocks}): looks like a ` +
       `restore or a broken read. Check by hand; if it is real, create ${s.massLockFile} (and remove it afterwards)`, 'team-mass');
     d.refusedTakeBack = d.takeBack.length;
     d.takeBack = [];
   }
   for (const g of d.give) {
-    const r = await giveTeam(users, ctx.boards, team, g);
-    if (r.length) { log(`gave WeKan account ${g.u.username} (${subOf(g.u)}) ${r.join(', ')}: Staff-Auth role in ${s.teamRoles}`); done.push(['give', g.u.username, r]); }
+    const r = await giveTeam(users, ctx.boards, g);
+    if (r.length) { log(`gave WeKan account ${g.u.username} (${subOf(g.u)}) ${r.join(', ')}: Staff-Auth role in ${g.team.roles}`); done.push(['give', g.u.username, r]); }
   }
   for (const t of d.takeBack) {
     const r = await takeBackTeam(users, ctx.boards, t);
@@ -606,7 +655,7 @@ async function main() {
       `${r.linked} linked accounts, exempt [${exemptNames}], would lock [${r.lock.map(u => u.username)}], unlock [${r.unlock.map(u => u.username)}]` +
       (refusedMsg ? `, refused: ${r.refused}` : '') + (r.exemptHits.length ? `, exempt and inactive: [${r.exemptHits.map(u => u.username)}]` : '') +
       (ctx.allowMass() ? ', MASS-LOCK GUARD OFF' : '') + `, would sign out [${so.candidates.map(c => c.u.username)}]` +
-      `, team "${s.team}": ` + (teamError ? `ERROR ${teamError}` : `would give [${tp.give.map(g => g.u.username)}], take back [${tp.takeBack.map(t => t.u.username)}]`) +
+      `, teams [${s.teams.map(t => t.name)}]: ` + (teamError ? `ERROR ${teamError}` : `would give [${tp.give.map(g => `${g.u.username} ${g.team.name}`)}], take back [${tp.takeBack.map(t => t.u.username)}]`) +
       (teamAlerts.length ? ` (team alert: ${teamAlerts.join('; ')})` : '') +
       `, API: ${nudgeOn ? 'bot signs in' : 'bot UNAVAILABLE'}`);
     await client.close();

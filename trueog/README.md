@@ -12,7 +12,7 @@ a secret: values that are secret on the server appear as `<placeholders>`. The w
 | `nginx/wekan.conf` | `/etc/nginx/sites-available/wekan.conf` | Reverse proxy; injects the sign-in-page style and script (below). |
 | `nginx/trueog-signed-out.js` | `/var/www/trueog-wekan/signed-out.js` (served at `/trueog-signed-out.js`) | Sign-in on request from the Staff-Auth panel and the "Signed out of Staff-Auth" message (below). |
 | `nginx/trueog-logo.png` | `/var/www/trueog-wekan/trueog-logo.png` (served at `/trueog-logo.png`) | The TrueOG logo Gitea's landing page shows, for WeKan's sign-in page. |
-| `authwatch/` | `/usr/local/sbin/trueog-wekan-authwatch.mjs`, `/etc/init.d/trueog-wekan-authwatch`, `/etc/logrotate.d/` | Locks and signs out WeKan accounts when their Staff-Auth sign-in ends; gives Staff-Auth Admins and Developers the developer team's boards. Installed by `install-wekan-authwatch.sh`; tests in `trueog-wekan-authwatch-test.mjs`. |
+| `authwatch/` | `/usr/local/sbin/trueog-wekan-authwatch.mjs`, `/etc/init.d/trueog-wekan-authwatch`, `/etc/logrotate.d/` | Locks and signs out WeKan accounts when their Staff-Auth sign-in ends; gives staff their teams' boards by Staff-Auth role. Installed by `install-wekan-authwatch.sh`; tests in `trueog-wekan-authwatch-test.mjs`. |
 | `upgrade/` | `/home/system/gitea-upgrade` | `upgrade-wekan.sh` (step-by-step upgrades with verified backups) and its helpers; `wekan-patch-13.06.py` applies TrueOG's patches to the compiled release. |
 
 ## Sign-in (since 2026-11-11)
@@ -56,12 +56,17 @@ a secret: values that are secret on the server appear as `<placeholders>`. The w
   account is active again, and signs a person out of WeKan (sessions ended, account not disabled) when Hydra no longer
   accepts the token from their last sign-in (logout, revocation, expiry). No account is exempt. Add each new WeKan
   version to `REVIEWED_WEKAN` after reading its source, or the service only watches.
-- **Staff team** (since 2026-12-14; operator: "TheMonsterEric and other staff like them should have the same general
-  permissions as SKBotNL on wekan"). Every 10 s `trueog-wekan-authwatch` puts each linked, unlocked account whose
-  Staff-Auth role is ADMIN or DEVELOPER (the Staff-Auth roles that may use Gitea) in the team "TrueOG Developers" and
-  gives it the board memberships that team gives, by WeKan's own rules (#4178, `grantedBy: ["team:<id>"]`; WeKan lets
-  only board members edit; unarchived boards, templates excepted). If the service put the account in the team
-  (`trueogTeamSync.teamId`), it takes the team back on demotion, deactivation, deletion or lock, the way WeKan does when
+- **Staff teams** (since 2026-12-14; operator: "TheMonsterEric and other staff like them should have the same general
+  permissions as SKBotNL on wekan", then "Moderators should be able to edit the main kanban board but not Helpers").
+  `TRUEOG_WEKAN_AUTHWATCH_TEAMS` gives each WeKan team its Staff-Auth roles; by default "TrueOG Developers" (ADMIN,
+  DEVELOPER: the roles that may use Gitea; DiamondBank-OG is shared with it) and "TrueOG Moderators" (ADMIN, DEVELOPER,
+  MODERATOR; the main board "Kanban" is shared with it). Every 10 s `trueog-wekan-authwatch` puts each linked, unlocked
+  account with one of a team's roles in that team and gives it the board memberships the team gives, by WeKan's own
+  rules (#4178, `grantedBy: ["team:<id>"]`; WeKan lets only board members edit; unarchived boards, templates
+  excepted). To give a team another board, share the board with the team in WeKan, or run
+  `authwatch/wekan-share-board-with-team.mjs "<team>" "<board title>"` as system (it also creates a missing team).
+  If the service put the account in a team (`trueogTeamSync.teams`; before 2026-12-14 `trueogTeamSync.teamId`), it
+  takes the team back on demotion, deactivation, deletion or lock, the way WeKan does when
   someone leaves a team (team-derived entries lose the grant; a board admin stays as a direct member; more than two
   at once are refused and alerted, like mass locks). Direct memberships, team membership given by hand and a removal
   made while the grant was still there are never undone. Unlike WeKan's own team change it writes the database

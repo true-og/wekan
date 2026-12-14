@@ -264,7 +264,9 @@ fs.writeFileSync(envf, 'export MONGO_URL=http://x\n'); { let t = false; try { W.
   const roles = entries => { const m = new Map(entries.map(([n, a]) => [id(n), a])); m.roles = new Map(entries.map(([n, , r]) => [id(n), r])); return m; };
   const base = [[1, true, 'DEVELOPER'], [2, true, 'HELPER'], [3, true, 'ADMIN'], [4, true, 'DEVELOPER'], [5, true, null]];
   const demoted = [[1, true, 'HELPER'], ...base.slice(1)];
-  const tctx = (seq, over = {}) => ctxWith([], { teams: teamsC, boards: boardsC, readStaffRoles: (() => { let i = 0; return async () => seq[Math.min(i++, seq.length - 1)]; })(), ...over });
+  const devOnly = { ...s, teams: [{ name: 'TrueOG Developers', roles: ['ADMIN', 'DEVELOPER'] }] };
+  const tctx = (seq, over = {}) => ctxWith([], { s: devOnly, teams: teamsC, boards: boardsC, readStaffRoles: (() => { let i = 0; return async () => seq[Math.min(i++, seq.length - 1)]; })(), ...over });
+  const recorded = async n => W.recordedTeams(await get(n)).map(r => r.teamId);
   const entry = async (b, n) => ((await boardsC.findOne({ _id: b })).members || []).find(m => m.userId === n);
   const inTeam = async n => ((await get(n)).teams || []).some(t => t.teamId === 'T');
   const g = ['team:T'];
@@ -273,9 +275,9 @@ fs.writeFileSync(envf, 'export MONGO_URL=http://x\n'); { let t = false; try { W.
   let e = await entry('B1', 'dev');
   ok(await inTeam('dev') && e && e.isActive === true && JSON.stringify(e.grantedBy) === JSON.stringify(g) && e.isAdmin === false, 'team: developer gets the team and a team-derived entry');
   ok(!(await entry('B2', 'dev')) && !(await entry('B3', 'dev')) && !(await entry('B4', 'dev')) && !(await entry('B5', 'dev')), 'team: not boards with the share off, archived, not shared or templates');
-  ok((await get('dev')).trueogTeamSync?.teamId === 'T', 'team: the team this service gave is recorded');
+  ok(JSON.stringify((await get('dev')).trueogTeamSync?.teams) === JSON.stringify([{ teamId: 'T', name: 'TrueOG Developers' }]), 'team: the team this service gave is recorded with its name');
   ok(!(await inTeam('helper')) && !(await entry('B1', 'helper')), 'team: helper gets nothing');
-  ok(!(await entry('B1', 'byhand')).grantedBy && !(await entry('B1', 'admin')).grantedBy && !(await get('byhand')).trueogTeamSync, 'team: direct entries and hand-given team untouched');
+  ok(!(await entry('B1', 'byhand')).grantedBy && !(await entry('B1', 'admin')).grantedBy && (await recorded('byhand')).length === 0, 'team: direct entries and hand-given team untouched');
   ok(!(await inTeam('odd')) && !(await entry('B1', 'odd')), 'team: an unreadable role gets nothing');
   t = await W.runTeamPass(tctx([roles(base)]));
   ok(t.done.length === 0, 'team: second pass changes nothing');
@@ -287,7 +289,7 @@ fs.writeFileSync(envf, 'export MONGO_URL=http://x\n'); { let t = false; try { W.
   await W.runTeamPass(tctx([roles(base)]));
   ok((await entry('B6', 'dev'))?.isActive === true, 'team: a board shared later is given too');
   t = await W.runTeamPass(tctx([roles(demoted)]));
-  ok(!(await inTeam('dev')) && !(await get('dev')).trueogTeamSync, 'team: demotion takes the team back');
+  ok(!(await inTeam('dev')) && (await recorded('dev')).length === 0, 'team: demotion takes the team back');
   for (const b of ['B1', 'B6']) { e = await entry(b, 'dev'); ok(e && e.isActive === false && Array.isArray(e.grantedBy) && e.grantedBy.length === 0, `team: demotion deactivates the team-derived entry on ${b}`); }
   ok(await inTeam('byhand') && (await entry('B1', 'byhand')).isActive === true, 'team: hand-given team and direct entries stay');
   t = await W.runTeamPass(tctx([roles([...base.slice(0, 3), [4, true, 'HELPER'], base[4]])]));
@@ -326,13 +328,26 @@ fs.writeFileSync(envf, 'export MONGO_URL=http://x\n'); { let t = false; try { W.
   await boardsC.updateOne({ _id: 'B1', 'members.userId': 'dev' }, { $set: { 'members.$.isActive': true, 'members.$.grantedBy': ['team:T', 'team:X'] } });
   await W.runTeamPass(tctx([roles(demoted)]));
   e = await entry('B1', 'dev'); ok(e.isActive === true && JSON.stringify(e.grantedBy) === '["team:X"]', 'team: take-back pulls only this grant when another team also gives the entry');
-  // a team recorded under another id is taken back before the configured one is given
+  // a team from before 2026-12-14 (trueogTeamSync.teamId) that no configured team has is taken back
   await users.updateOne({ _id: 'dev' }, { $set: { trueogTeamSync: { teamId: 'OLD' }, teams: [{ teamId: 'OLD', teamDisplayName: 'Old' }] } });
   await boardsC.updateOne({ _id: 'B4' }, { $push: { members: { userId: 'dev', isAdmin: false, isActive: true, grantedBy: ['team:OLD'] } } });
   await W.runTeamPass(tctx([roles(base)]));
-  ok(!((await get('dev')).teams || []).some(t => t.teamId === 'OLD') && (await entry('B4', 'dev')).isActive === false && !(await inTeam('dev')), 'team: an old recorded team goes first');
+  ok(!((await get('dev')).teams || []).some(t => t.teamId === 'OLD') && (await entry('B4', 'dev')).isActive === false, 'team: a recorded team no configured team accounts for is taken back');
+  ok(await inTeam('dev') && JSON.stringify(await recorded('dev')) === '["T"]', 'team: and the configured team is given');
+  // the configured team recreated under a new id: the old one goes first, then the new one is given
+  await users.updateOne({ _id: 'dev' }, { $set: { trueogTeamSync: { teams: [{ teamId: 'OLD', name: 'TrueOG Developers' }] }, teams: [{ teamId: 'OLD', teamDisplayName: 'TrueOG Developers' }] } });
+  await boardsC.updateOne({ _id: 'B4', 'members.userId': 'dev' }, { $set: { 'members.$.isActive': true, 'members.$.grantedBy': ['team:OLD'] } });
   await W.runTeamPass(tctx([roles(base)]));
-  ok(await inTeam('dev') && (await get('dev')).trueogTeamSync?.teamId === 'T', 'team: then the configured team is given');
+  ok(!((await get('dev')).teams || []).some(t => t.teamId === 'OLD') && (await entry('B4', 'dev')).isActive === false && !(await inTeam('dev')), 'team: an old id of a configured team goes first');
+  await W.runTeamPass(tctx([roles(base)]));
+  ok(await inTeam('dev') && JSON.stringify(await recorded('dev')) === '["T"]', 'team: then the configured team is given');
+  // a record from before 2026-12-14 for the configured team still counts, and is taken back on demotion
+  await users.updateOne({ _id: 'dev' }, { $set: { trueogTeamSync: { teamId: 'T' } } });
+  t = await W.runTeamPass(tctx([roles(base)]));
+  ok(t.done.length === 0 && t.takeBack.length === 0, 'team: an old-style record of the configured team changes nothing');
+  await W.runTeamPass(tctx([roles(demoted)]));
+  ok(!(await inTeam('dev')) && (await recorded('dev')).length === 0, 'team: an old-style record is taken back on demotion');
+  await W.runTeamPass(tctx([roles(base)]));
   // mass take-back refused and alerted, unless allowed
   for (const n of ['helper', 'odd']) await users.updateOne({ _id: n }, { $set: { trueogTeamSync: { teamId: 'T' }, teams: inT.teams } });
   const massNotes = [];
@@ -349,6 +364,43 @@ fs.writeFileSync(envf, 'export MONGO_URL=http://x\n'); { let t = false; try { W.
   t = await W.runTeamPass(tctx([roles(demoted)], { alert: m => notes.push(m) }));
   ok(notes.some(m => m.includes('not found while 1 accounts')) && !(await inTeam('dev')), 'team: missing team alerts, take-back continues by recorded id');
   await teamsC.updateOne({ _id: 'T' }, { $set: { teamDisplayName: 'TrueOG Developers' } });
+}
+
+// 19 several teams, each with its own roles: Moderators edit the main board, Developers also get theirs
+{
+  const teamsC = db.collection('team'), boardsC = db.collection('boards');
+  await teamsC.deleteMany({}); await boardsC.deleteMany({});
+  await teamsC.insertMany([{ _id: 'D', teamDisplayName: 'TrueOG Developers' }, { _id: 'M', teamDisplayName: 'TrueOG Moderators' }]);
+  await boardsC.insertMany([
+    { _id: 'K', title: 'Kanban', teams: [{ teamId: 'M', isActive: true }], members: [] },
+    { _id: 'DB', title: 'DiamondBank-OG', teams: [{ teamId: 'D', isActive: true }], members: [] },
+  ]);
+  await reset([user('mod', 1), user('dev', 2), user('helper', 3)]);
+  const roles = entries => { const m = new Map(entries.map(([n, a]) => [id(n), a])); m.roles = new Map(entries.map(([n, , r]) => [id(n), r])); return m; };
+  const two = { ...s, teams: W.parseTeams('TrueOG Developers=ADMIN,DEVELOPER;TrueOG Moderators=ADMIN,DEVELOPER,MODERATOR') };
+  const tctx = seq => ctxWith([], { s: two, teams: teamsC, boards: boardsC, readStaffRoles: (() => { let i = 0; return async () => seq[Math.min(i++, seq.length - 1)]; })() });
+  const on = async (b, n) => ((await boardsC.findOne({ _id: b })).members || []).find(m => m.userId === n)?.isActive === true;
+  const teamsOf = async n => ((await get(n)).teams || []).map(t => t.teamId).sort().join(',');
+  const base = [[1, true, 'MODERATOR'], [2, true, 'DEVELOPER'], [3, true, 'HELPER']];
+  await W.runTeamPass(tctx([roles(base)]));
+  ok(await on('K', 'mod') && !(await on('DB', 'mod')) && await teamsOf('mod') === 'M', 'teams: a moderator edits the main board only');
+  ok(await on('K', 'dev') && await on('DB', 'dev') && await teamsOf('dev') === 'D,M', 'teams: a developer gets both teams and boards');
+  ok(!(await on('K', 'helper')) && await teamsOf('helper') === '', 'teams: a helper gets neither');
+  const t2 = await W.runTeamPass(tctx([roles(base)]));
+  ok(t2.done.length === 0, 'teams: second pass changes nothing');
+  await W.runTeamPass(tctx([roles([[1, true, 'MODERATOR'], [2, true, 'MODERATOR'], [3, true, 'HELPER']])]));
+  ok(await on('K', 'dev') && !(await on('DB', 'dev')) && await teamsOf('dev') === 'M', 'teams: developer to moderator keeps the main board, loses the other');
+  await W.runTeamPass(tctx([roles([[1, true, 'HELPER'], [2, true, 'MODERATOR'], [3, true, 'MODERATOR']])]));
+  ok(!(await on('K', 'mod')) && await teamsOf('mod') === '' && await on('K', 'helper'), 'teams: moderator to helper loses the main board; helper to moderator gets it');
+  // two developers demoted at once lose four teams: the mass guard counts accounts (limit 2), so it goes ahead
+  await W.runTeamPass(tctx([roles([[1, true, 'DEVELOPER'], [2, true, 'DEVELOPER'], [3, true, 'HELPER']])]));
+  ok(await teamsOf('mod') === 'D,M' && await teamsOf('dev') === 'D,M', 'teams: two developers set up');
+  const notes2 = [];
+  await W.runTeamPass({ ...tctx([roles([[1, true, 'HELPER'], [2, true, 'HELPER'], [3, true, 'HELPER']])]), alert: m => notes2.push(m) });
+  ok(!notes2.length && await teamsOf('mod') === '' && await teamsOf('dev') === '', 'teams: demoting two developers takes back all four teams');
+  ok(JSON.stringify(W.parseTeams('A=X;B = Y, Z')) === '[{"name":"A","roles":["X"]},{"name":"B","roles":["Y","Z"]}]', 'parseTeams');
+  for (const bad of ['A', ' =X', '', ' ; ', 'A=X;A=Y']) { let threw = false; try { W.parseTeams(bad); } catch { threw = true; } ok(threw, `parseTeams refuses "${bad}"`); }
+  await teamsC.deleteMany({}); await boardsC.deleteMany({});
 }
 
 if (process.getuid() === 0) {
