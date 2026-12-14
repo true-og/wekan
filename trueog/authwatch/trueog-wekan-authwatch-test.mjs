@@ -229,8 +229,12 @@ srv.close();
 
 // 15 parseStaff
 ok(W.parseStaff(`${id(1)}\tf\n${id(2)}\tt\n`).get(id(2)) === false, 'parseStaff t/f');
-for (const [bad, name] of [['', 'empty'], [`${id(1)}\tx\n`, 'bad flag'], [`nope\tf\n`, 'bad uuid'], [`${id(1)}\tf\textra\n`, 'extra column']]) {
-  let t = false; try { W.parseStaff(bad); } catch { t = true; } ok(t, 'parseStaff rejects ' + name);
+{ const ps = W.parseStaff(`${id(1)}\tf\tDEVELOPER\n${id(2)}\tt\tHELPER\n${id(3)}\tf\tadmin;\n`, true);
+  ok(ps.get(id(2)) === false && ps.roles.get(id(1)) === 'DEVELOPER' && ps.roles.get(id(2)) === 'HELPER', 'parseStaff with roles');
+  ok(ps.get(id(3)) === true && ps.roles.get(id(3)) === null, 'parseStaff: a malformed role reads as null, never throws'); }
+for (const [bad, name, roles] of [['', 'empty'], [`${id(1)}\tx\n`, 'bad flag'], [`nope\tf\n`, 'bad uuid'],
+  [`${id(1)}\tf\textra\n`, 'extra column'], [`${id(1)}\tf\n`, 'missing role column', true], [`${id(1)}\tx\tADMIN\n`, 'bad flag with roles', true]]) {
+  let t = false; try { W.parseStaff(bad, roles); } catch { t = true; } ok(t, 'parseStaff rejects ' + name);
 }
 
 // 16 mongoUrl parsing
@@ -241,23 +245,133 @@ for (const [text, want] of [["export MONGO_URL='mongodb://x/y'\n", 'mongodb://x/
 }
 fs.writeFileSync(envf, 'export MONGO_URL=http://x\n'); { let t = false; try { W.mongoUrl(envf); } catch { t = true; } ok(t, 'mongoUrl rejects non-mongodb'); }
 
+// 18 staff team: Admins and Developers get the team and its boards by WeKan's own grantedBy rules (#4178)
+{
+  const teamsC = db.collection('team'), boardsC = db.collection('boards');
+  await teamsC.deleteMany({}); await boardsC.deleteMany({});
+  await teamsC.insertOne({ _id: 'T', teamDisplayName: 'TrueOG Developers' });
+  const direct = (uid, extra = {}) => ({ userId: uid, isAdmin: false, isActive: true, isNoComments: false, isCommentOnly: false, isWorker: false, ...extra });
+  const shared = { teams: [{ teamId: 'T', isActive: true }] };
+  await boardsC.insertMany([
+    { _id: 'B1', title: 'shared', ...shared, members: [direct('admin', { isAdmin: true }), direct('byhand')] },
+    { _id: 'B2', title: 'share off', teams: [{ teamId: 'T', isActive: false }], members: [] },
+    { _id: 'B3', title: 'archived', archived: true, ...shared, members: [] },
+    { _id: 'B4', title: 'not shared', members: [] },
+    { _id: 'B5', title: 'template', type: 'template-board', ...shared, members: [] },
+  ]);
+  const inT = { teams: [{ teamId: 'T', teamDisplayName: 'TrueOG Developers' }] };
+  await reset([user('dev', 1), user('helper', 2), user('admin', 3, inT), user('byhand', 4, inT), user('odd', 5)]);
+  const roles = entries => { const m = new Map(entries.map(([n, a]) => [id(n), a])); m.roles = new Map(entries.map(([n, , r]) => [id(n), r])); return m; };
+  const base = [[1, true, 'DEVELOPER'], [2, true, 'HELPER'], [3, true, 'ADMIN'], [4, true, 'DEVELOPER'], [5, true, null]];
+  const demoted = [[1, true, 'HELPER'], ...base.slice(1)];
+  const tctx = (seq, over = {}) => ctxWith([], { teams: teamsC, boards: boardsC, readStaffRoles: (() => { let i = 0; return async () => seq[Math.min(i++, seq.length - 1)]; })(), ...over });
+  const entry = async (b, n) => ((await boardsC.findOne({ _id: b })).members || []).find(m => m.userId === n);
+  const inTeam = async n => ((await get(n)).teams || []).some(t => t.teamId === 'T');
+  const g = ['team:T'];
+
+  let t = await W.runTeamPass(tctx([roles(base)]));
+  let e = await entry('B1', 'dev');
+  ok(await inTeam('dev') && e && e.isActive === true && JSON.stringify(e.grantedBy) === JSON.stringify(g) && e.isAdmin === false, 'team: developer gets the team and a team-derived entry');
+  ok(!(await entry('B2', 'dev')) && !(await entry('B3', 'dev')) && !(await entry('B4', 'dev')) && !(await entry('B5', 'dev')), 'team: not boards with the share off, archived, not shared or templates');
+  ok((await get('dev')).trueogTeamSync?.teamId === 'T', 'team: the team this service gave is recorded');
+  ok(!(await inTeam('helper')) && !(await entry('B1', 'helper')), 'team: helper gets nothing');
+  ok(!(await entry('B1', 'byhand')).grantedBy && !(await entry('B1', 'admin')).grantedBy && !(await get('byhand')).trueogTeamSync, 'team: direct entries and hand-given team untouched');
+  ok(!(await inTeam('odd')) && !(await entry('B1', 'odd')), 'team: an unreadable role gets nothing');
+  t = await W.runTeamPass(tctx([roles(base)]));
+  ok(t.done.length === 0, 'team: second pass changes nothing');
+  t = await W.runTeamPass(tctx([roles(demoted), roles(base)]));
+  ok(t.done.length === 0 && await inTeam('dev'), 'team: reads that disagree change nothing');
+
+  // a board shared after the grant (WeKan's setBoardTeams adds team members the same way), then demotion
+  await boardsC.insertOne({ _id: 'B6', title: 'later', ...shared, members: [] });
+  await W.runTeamPass(tctx([roles(base)]));
+  ok((await entry('B6', 'dev'))?.isActive === true, 'team: a board shared later is given too');
+  t = await W.runTeamPass(tctx([roles(demoted)]));
+  ok(!(await inTeam('dev')) && !(await get('dev')).trueogTeamSync, 'team: demotion takes the team back');
+  for (const b of ['B1', 'B6']) { e = await entry(b, 'dev'); ok(e && e.isActive === false && Array.isArray(e.grantedBy) && e.grantedBy.length === 0, `team: demotion deactivates the team-derived entry on ${b}`); }
+  ok(await inTeam('byhand') && (await entry('B1', 'byhand')).isActive === true, 'team: hand-given team and direct entries stay');
+  t = await W.runTeamPass(tctx([roles([...base.slice(0, 3), [4, true, 'HELPER'], base[4]])]));
+  ok(await inTeam('byhand') && (await entry('B1', 'byhand')).isActive === true, 'team: a demoted person whose team was given by hand keeps it');
+
+  // re-promotion reactivates; a board admin's re-add by hand (direct) survives the next demotion; a board admin stays
+  await W.runTeamPass(tctx([roles(base)]));
+  ok((await entry('B1', 'dev')).isActive === true && (await entry('B6', 'dev')).isActive === true && await inTeam('dev'), 'team: re-promotion reactivates the entries');
+  await boardsC.updateOne({ _id: 'B1', 'members.userId': 'dev' }, { $set: { 'members.$.isActive': false }, $unset: { 'members.$.grantedBy': '' } });
+  await boardsC.updateOne({ _id: 'B1', 'members.userId': 'dev' }, { $set: { 'members.$.isActive': true } });
+  await boardsC.updateOne({ _id: 'B6', 'members.userId': 'dev' }, { $set: { 'members.$.isAdmin': true } });
+  await W.runTeamPass(tctx([roles(demoted)]));
+  e = await entry('B1', 'dev'); ok(e.isActive === true && !e.grantedBy, 'team: a membership a board admin gave by hand stays after demotion');
+  e = await entry('B6', 'dev'); ok(e.isActive === true && e.isAdmin === true && e.grantedBy === undefined, 'team: a board admin stays, now direct');
+
+  // locked -> taken back; malformed role -> left alone; unreviewed / --check write nothing
+  await W.runTeamPass(tctx([roles(base)]));
+  await users.updateOne({ _id: 'dev' }, { $set: { loginDisabled: true } });
+  await W.runTeamPass(tctx([roles(base)]));
+  ok(!(await inTeam('dev')), 'team: a locked account loses the team this service gave');
+  await users.updateOne({ _id: 'dev' }, { $unset: { loginDisabled: '' } });
+  await W.runTeamPass(tctx([roles(base)]));
+  t = await W.runTeamPass(tctx([roles([[1, true, null], ...base.slice(1)])]));
+  ok(t.done.length === 0 && await inTeam('dev'), 'team: an unreadable role takes nothing back');
+  t = await W.runTeamPass(tctx([roles(demoted)], { version: '13.99' }));
+  ok(t.done.length === 0 && await inTeam('dev'), 'team: unreviewed WeKan only watches');
+  t = await W.runTeamPass(tctx([roles(demoted)], { write: false }));
+  ok(t.takeBack.length === 1 && t.done.length === 0 && await inTeam('dev'), 'team: --check writes nothing');
+
+  // an entry switched off while it still has the grant (WeKan's REST removal) stays off
+  await W.runTeamPass(tctx([roles(base)]));
+  await boardsC.updateOne({ _id: 'B1', 'members.userId': 'dev' }, { $set: { 'members.$.isActive': false, 'members.$.grantedBy': ['team:T'] } });
+  await W.runTeamPass(tctx([roles(base)]));
+  ok((await entry('B1', 'dev')).isActive === false, 'team: a removal that kept the grant is not undone');
+  // pullGrant: another team still grants the entry -> it stays active without this team's grant
+  await boardsC.updateOne({ _id: 'B1', 'members.userId': 'dev' }, { $set: { 'members.$.isActive': true, 'members.$.grantedBy': ['team:T', 'team:X'] } });
+  await W.runTeamPass(tctx([roles(demoted)]));
+  e = await entry('B1', 'dev'); ok(e.isActive === true && JSON.stringify(e.grantedBy) === '["team:X"]', 'team: take-back pulls only this grant when another team also gives the entry');
+  // a team recorded under another id is taken back before the configured one is given
+  await users.updateOne({ _id: 'dev' }, { $set: { trueogTeamSync: { teamId: 'OLD' }, teams: [{ teamId: 'OLD', teamDisplayName: 'Old' }] } });
+  await boardsC.updateOne({ _id: 'B4' }, { $push: { members: { userId: 'dev', isAdmin: false, isActive: true, grantedBy: ['team:OLD'] } } });
+  await W.runTeamPass(tctx([roles(base)]));
+  ok(!((await get('dev')).teams || []).some(t => t.teamId === 'OLD') && (await entry('B4', 'dev')).isActive === false && !(await inTeam('dev')), 'team: an old recorded team goes first');
+  await W.runTeamPass(tctx([roles(base)]));
+  ok(await inTeam('dev') && (await get('dev')).trueogTeamSync?.teamId === 'T', 'team: then the configured team is given');
+  // mass take-back refused and alerted, unless allowed
+  for (const n of ['helper', 'odd']) await users.updateOne({ _id: n }, { $set: { trueogTeamSync: { teamId: 'T' }, teams: inT.teams } });
+  const massNotes = [];
+  const allNo = [[1, true, 'HELPER'], [2, true, 'HELPER'], [3, true, 'ADMIN'], [4, true, 'DEVELOPER'], [5, true, 'HELPER']];
+  t = await W.runTeamPass(tctx([roles(allNo)], { alert: (m, k) => massNotes.push(k + ' ' + m) }));
+  ok(massNotes.some(m => m.startsWith('team-mass NOT taking the team back from 3')) && await inTeam('dev') && await inTeam('helper'), 'team: a mass take-back is refused and alerted');
+  t = await W.runTeamPass(tctx([roles(allNo)], { allowMass: () => true }));
+  ok(!(await inTeam('dev')) && !(await inTeam('helper')) && !(await inTeam('odd')), 'team: allowed by the operator, it goes ahead');
+  await W.runTeamPass(tctx([roles(base)]));
+
+  // the team renamed away while someone holds it from this service: alert, and taking back still works by its id
+  await teamsC.updateOne({ _id: 'T' }, { $set: { teamDisplayName: 'Renamed' } });
+  const notes = [];
+  t = await W.runTeamPass(tctx([roles(demoted)], { alert: m => notes.push(m) }));
+  ok(notes.some(m => m.includes('not found while 1 accounts')) && !(await inTeam('dev')), 'team: missing team alerts, take-back continues by recorded id');
+  await teamsC.updateOne({ _id: 'T' }, { $set: { teamDisplayName: 'TrueOG Developers' } });
+}
+
 if (process.getuid() === 0) {
 // 17 real psql path against a scratch PostgreSQL database
 const pg = (sql, db = 'postgres') => spawnSync('/usr/sbin/runuser', ['-u', 'postgres', '--', '/usr/bin/psql', '-X', '-q', '-At', '-v', 'ON_ERROR_STOP=1', '-d', db, '-c', sql], { encoding: 'utf8' });
 pg('drop database if exists wekan_authwatch_test');
 ok(pg('create database wekan_authwatch_test').status === 0, 'scratch pg created');
-pg(`create table users (id serial, uuid uuid not null, deactivated boolean not null, totp_secret text); insert into users (uuid, deactivated, totp_secret) values ('${id(1)}', false, 'S'), ('${id(2)}', true, 'S')`, 'wekan_authwatch_test');
+pg(`create table users (id serial, uuid uuid not null, deactivated boolean not null, role text not null, totp_secret text); insert into users (uuid, deactivated, role, totp_secret) values ('${id(1)}', false, 'DEVELOPER', 'S'), ('${id(2)}', true, 'HELPER', 'S')`, 'wekan_authwatch_test');
 const wrapper = path.join(tmp, 'psql');
 fs.writeFileSync(wrapper, '#!/bin/sh\nexec /usr/sbin/runuser -u postgres -- /usr/bin/psql "$@"\n', { mode: 0o755 });
 const ps = { ...s, psql: wrapper, pgConninfo: 'dbname=wekan_authwatch_test' };
 const staff = await W.readStaffViaPsql(ps);
-ok(staff.get(id(1)) === true && staff.get(id(2)) === false && staff.size === 2, 'psql read');
+ok(staff.get(id(1)) === true && staff.get(id(2)) === false && staff.size === 2 && !staff.roles, 'psql read (no role column)');
+pg(`insert into users (uuid, deactivated, role) values ('${id(3)}', false, 'lower;case')`, 'wekan_authwatch_test');
+ok((await W.readStaffViaPsql(ps)).get(id(3)) === true, 'psql read for locking ignores a malformed role');
+const staffR = await W.readStaffViaPsql(ps, true);
+ok(staffR.roles.get(id(1)) === 'DEVELOPER' && staffR.roles.get(id(3)) === null, 'psql read with roles');
 threw = false; try { await W.readStaffViaPsql({ ...ps, pgConninfo: 'dbname=does_not_exist_x' }); } catch { threw = true; } ok(threw, 'psql error throws');
 pg('delete from users', 'wekan_authwatch_test');
 threw = false; try { await W.readStaffViaPsql(ps); } catch { threw = true; } ok(threw, 'empty Staff-Auth throws');
-// column grant: a role with SELECT on uuid, deactivated only can run the query but not read totp_secret
-pg(`drop role if exists wekan_authwatch_t; create role wekan_authwatch_t; grant select (uuid, deactivated) on users to wekan_authwatch_t; insert into users (uuid, deactivated) values ('${id(1)}', false)`, 'wekan_authwatch_test');
-ok(pg('set role wekan_authwatch_t; select uuid, deactivated from users', 'wekan_authwatch_test').status === 0, 'column grant allows the query');
+// column grant: a role with SELECT on uuid, deactivated, role only can run the query but not read totp_secret
+pg(`drop role if exists wekan_authwatch_t; create role wekan_authwatch_t; grant select (uuid, deactivated, role) on users to wekan_authwatch_t; insert into users (uuid, deactivated, role) values ('${id(1)}', false, 'ADMIN')`, 'wekan_authwatch_test');
+ok(pg('set role wekan_authwatch_t; select uuid, deactivated, role from users', 'wekan_authwatch_test').status === 0, 'column grant allows the query');
 ok(pg('set role wekan_authwatch_t; select totp_secret from users', 'wekan_authwatch_test').status !== 0, 'column grant hides other columns');
 pg('drop database wekan_authwatch_test'); pg('drop role wekan_authwatch_t');
 

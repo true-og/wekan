@@ -11,7 +11,8 @@ a secret: values that are secret on the server appear as `<placeholders>`. The w
 | `openrc/wekan.initd`, `openrc/wekan.confd` | `/etc/init.d/wekan`, `/etc/conf.d/wekan` | Service; `node=` picks the Node version (26 since WeKan 13.06). |
 | `nginx/wekan.conf` | `/etc/nginx/sites-available/wekan.conf` | Reverse proxy; injects the sign-in-page style and script (below). |
 | `nginx/trueog-signed-out.js` | `/var/www/trueog-wekan/signed-out.js` (served at `/trueog-signed-out.js`) | Sign-in on request from the Staff-Auth panel and the "Signed out of Staff-Auth" message (below). |
-| `authwatch/` | `/usr/local/sbin/trueog-wekan-authwatch.mjs`, `/etc/init.d/trueog-wekan-authwatch`, `/etc/logrotate.d/` | Locks and signs out WeKan accounts when their Staff-Auth sign-in ends. Installed by `install-wekan-authwatch.sh`; tests in `trueog-wekan-authwatch-test.mjs`. |
+| `nginx/trueog-logo.png` | `/var/www/trueog-wekan/trueog-logo.png` (served at `/trueog-logo.png`) | The TrueOG logo Gitea's landing page shows, for WeKan's sign-in page. |
+| `authwatch/` | `/usr/local/sbin/trueog-wekan-authwatch.mjs`, `/etc/init.d/trueog-wekan-authwatch`, `/etc/logrotate.d/` | Locks and signs out WeKan accounts when their Staff-Auth sign-in ends; gives Staff-Auth Admins and Developers the developer team's boards. Installed by `install-wekan-authwatch.sh`; tests in `trueog-wekan-authwatch-test.mjs`. |
 | `upgrade/` | `/home/system/gitea-upgrade` | `upgrade-wekan.sh` (step-by-step upgrades with verified backups) and its helpers; `wekan-patch-13.06.py` applies TrueOG's patches to the compiled release. |
 
 ## Sign-in (since 2026-11-11)
@@ -55,6 +56,17 @@ a secret: values that are secret on the server appear as `<placeholders>`. The w
   account is active again, and signs a person out of WeKan (sessions ended, account not disabled) when Hydra no longer
   accepts the token from their last sign-in (logout, revocation, expiry). No account is exempt. Add each new WeKan
   version to `REVIEWED_WEKAN` after reading its source, or the service only watches.
+- **Staff team** (since 2026-12-14; operator: "TheMonsterEric and other staff like them should have the same general
+  permissions as SKBotNL on wekan"). Every 10 s `trueog-wekan-authwatch` puts each linked, unlocked account whose
+  Staff-Auth role is ADMIN or DEVELOPER (the Staff-Auth roles that may use Gitea) in the team "TrueOG Developers" and
+  gives it the board memberships that team gives, by WeKan's own rules (#4178, `grantedBy: ["team:<id>"]`; WeKan lets
+  only board members edit; unarchived boards, templates excepted). If the service put the account in the team
+  (`trueogTeamSync.teamId`), it takes the team back on demotion, deactivation, deletion or lock, the way WeKan does when
+  someone leaves a team (team-derived entries lose the grant; a board admin stays as a direct member; more than two
+  at once are refused and alerted, like mass locks). Direct memberships, team membership given by hand and a removal
+  made while the grant was still there are never undone. Unlike WeKan's own team change it writes the database
+  directly, so a deactivated member keeps their card memberships and watches and no activity is logged. Its database role reads `uuid`, `deactivated` and `role` only; the
+  role is read only for this, so it never holds up locking.
 
 ## Admin Panel settings (stored in WeKan's database, not in files)
 
@@ -62,7 +74,8 @@ a secret: values that are secret on the server appear as `<placeholders>`. The w
 | --- | --- |
 | Disable registration / forgot password | on / on |
 | Display authentication method | off |
-| OIDC button text (`oidcBtnText`) | `Sign in with Staff-Auth` |
+| OIDC button text (`oidcBtnText`) | `Sign in with Staff-Auth` (WeKan applies it only on some page updates; the style in `wekan.conf` shows it always) |
+| Custom login logo image URL (`customLoginLogoImageUrl`) | `https://todo.true-og.net/trueog-logo.png` (since 2026-12-14; the earlier GitHub address answers 404) |
 | Custom HTML after body start | `<style>/* TrueOG: hide the minicard completion checkbox */ .minicard-title .minicard-complete-toggle { display: none !important; }</style>` |
 
 The WeKan account `staffauth-lockbot` (no password, marked `trueogLockBot`) is created by the authwatch installer;

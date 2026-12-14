@@ -5,7 +5,7 @@
 #   doas sh /home/system/gitea-upgrade/install-wekan-authwatch.sh remove    stop and remove it (and its DB role)
 # Complete output and INSTALL_WEKAN_AUTHWATCH_EXIT=<status> are saved in logs/install-wekan-authwatch-<time>.log.
 # WeKan, Staff-Auth and Hydra are not restarted or reconfigured. What it sets up:
-#   - PostgreSQL role wekan_authwatch (login, SELECT on staffauth users(uuid, deactivated) only), with a new
+#   - PostgreSQL role wekan_authwatch (login, SELECT on staffauth users(uuid, deactivated, role) only), with a new
 #     random password in /etc/trueog-wekan-authwatch/pgpass (system, 0600) on every run;
 #   - WeKan admin account staffauth-lockbot (made by this tool, marked trueogLockBot) with NO password: it cannot
 #     sign in; the service writes itself a login token into the account and keeps it in memory. The service locks
@@ -117,7 +117,7 @@ if [ "$tests" != 0 ] || ! tail -1 "$WORK/tests" | grep -Eq '^([0-9]+)/\1 passed$
 	echo "tests failed; nothing installed" >&2; rm -rf "$WORK"; exit 1
 fi
 
-# The database role: read-only, two columns. A new password on every run, written only to the pgpass file
+# The database role: read-only, three columns (role since 2026-12-14: the staff team). A new password on every run, written only to the pgpass file
 # (sent to psql on its standard input, so it never appears in a process list).
 mkdir -p "$CONFDIR"; chown system:system "$CONFDIR"; chmod 700 "$CONFDIR"
 PW=$(/usr/bin/python3 -I -c 'import secrets; print(secrets.token_hex(24))')
@@ -134,8 +134,8 @@ printf "set log_statement = 'none';\nset log_min_error_statement = 'panic';\n\\\
 mv "$PGPASS.new" "$PGPASS"
 unset PW
 pg -d postgres -c "revoke all on database staffauth from $ROLE; grant connect on database staffauth to $ROLE"
-pg -d staffauth -c "revoke all on users from $ROLE; grant usage on schema public to $ROLE; grant select (uuid, deactivated) on users to $ROLE"
-echo "role $ROLE: login, SELECT (uuid, deactivated) on staffauth.users only; password in $PGPASS"
+pg -d staffauth -c "revoke all on users from $ROLE; grant usage on schema public to $ROLE; grant select (uuid, deactivated, role) on users to $ROLE"
+echo "role $ROLE: login, SELECT (uuid, deactivated, role) on staffauth.users only; password in $PGPASS"
 
 # The WeKan account the service uses to make WeKan disable a locked account itself (closing open tabs at
 # once): created or reset (administrator, enabled, no password, no tokens); the tool refuses an existing account

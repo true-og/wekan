@@ -9,7 +9,10 @@
  * removes that from the address and, only when the page was opened from the panel (document.referrer, sent by the
  * panel's links), keeps the sign-in page hidden (class trueog-sign-in, style in wekan.conf) and asks the server
  * whether this browser already has a WeKan session; if not, it starts the Staff-Auth sign-in, once. A link from any
- * other site gets the plain sign-in page, so no other site can sign anyone in.
+ * other site gets the plain sign-in page, so no other site can sign anyone in. Back from Staff-Auth, WeKan shows its
+ * sign-in page for a moment while it finishes signing in; "trueog.wekan.signingIn" in sessionStorage (set when this
+ * script starts a sign-in, valid 10 minutes, long enough to type a password and code) keeps that page hidden too,
+ * until the sign-in lands (at most 3 s).
  *
  * The message. When a Staff-Auth sign-in ends (logout in Staff-Auth or another app, staff access changed),
  * trueog-wekan-authwatch ends the WeKan sessions. WeKan 13.06 keeps its session in an HttpOnly cookie, which the page
@@ -28,6 +31,8 @@
   var MARKER = "trueog.wekan.signedIn";
   var PANEL_PARAM = "trueog-sign-in";
   var PANEL_ORIGIN = "https://staff-auth.true-og.net/";
+  var SIGNING_IN = "trueog.wekan.signingIn";
+  var PUBLIC_BOARD = "https://trueog.net/todo-list";
   var SETTLE_MS = 1500;
   var signInRequested = false; // opened from the Staff-Auth panel
   var signedInHere = false;    // someone was signed in while this page was open
@@ -55,15 +60,18 @@
       history.replaceState(history.state, "", url.pathname + url.search + url.hash);
     }
   } catch (e) { /* old browser: a plain visit */ }
+  if (Number(get("sessionStorage", SIGNING_IN)) > Date.now() - 600000) document.documentElement.classList.add("trueog-sign-in");
 
   function signInDone() {
     signInRequested = false;
+    del("sessionStorage", SIGNING_IN);
     document.documentElement.classList.remove("trueog-sign-in");
   }
 
   // What WeKan's own "Sign in with Staff-Auth" button does
   function signIn() {
     var m = meteor();
+    set("sessionStorage", SIGNING_IN, String(Date.now()));
     if (m && typeof m.loginWithOidc === "function") m.loginWithOidc({ loginStyle: "redirect" });
     else location.assign("/sign-in");
   }
@@ -97,8 +105,8 @@
     var signInButton = el("button", { type: "button", "class": "trueog-so-primary" }, "Sign in with Staff-Auth");
     signInButton.addEventListener("click", signIn);
     var dismiss = el("button", { type: "button", "class": "trueog-so-secondary" }, "Continue without signing in");
-    // This page as a signed-out visitor sees it (a tab signed out while open still shows the empty board)
-    dismiss.addEventListener("click", function () { location.reload(); });
+    // Operator 2026-12-14: the public board, as people who are not signed in see it
+    dismiss.addEventListener("click", function () { location.assign(PUBLIC_BOARD); });
     actions.appendChild(signInButton);
     actions.appendChild(dismiss);
     card.appendChild(actions);
@@ -144,6 +152,9 @@
 
   function check() {
     watchOwnSignOut();
+    // The button's visible text comes from wekan.conf's style; this gives screen readers the same name
+    var button = document.getElementById("at-oidc");
+    if (button && button.getAttribute("aria-label") !== "Sign in with Staff-Auth") button.setAttribute("aria-label", "Sign in with Staff-Auth");
     var m = meteor();
     // During WeKan's own Sign Out Meteor keeps the user id until the server answers: do not mark again
     if (!m || ownSignOut) return;
@@ -152,7 +163,7 @@
       endedBefore = false;
       settled = false;
       since = 0;
-      if (signInRequested) signInDone();
+      if (signInRequested || document.documentElement.classList.contains("trueog-sign-in")) signInDone();
       set("localStorage", MARKER, "1");
       if (overlay) { overlay.remove(); overlay = null; }  // signed in after all
       return;

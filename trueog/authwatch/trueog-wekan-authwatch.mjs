@@ -3,11 +3,12 @@
 // deactivated or deleted, and unlocks it when the Staff-Auth account is active again.
 //
 // Operator 2026-11-11: WeKan signs in through Staff-Auth (Hydra client "TrueOG WeKan"); any active staff
-// account may sign in; demotion between roles does not matter for WeKan; deactivation and deletion lock;
-// open sessions must end within seconds ("A": through WeKan's own API).
+// account may sign in; deactivation and deletion lock; open sessions must end within seconds ("A": through WeKan's
+// own API). The role decides only the staff team below (2026-12-14).
 //
 // How: once a second it reads uuid and deactivated from Staff-Auth's users table (PostgreSQL role
-// wekan_authwatch, SELECT on those two columns only) and every WeKan user linked to Staff-Auth
+// wekan_authwatch, SELECT on uuid, deactivated and role only; role is read only by the staff team pass, so it can
+// never hold up locking) and every WeKan user linked to Staff-Auth
 // (services.oidc.id = the Staff-Auth uuid, which is Hydra's subject). A linked WeKan account whose
 // Staff-Auth account is missing or deactivated, confirmed by a second read 0.5 s later, is locked:
 //   1. directly in the database, in one conditional update: loginDisabled=true, loginDisabledReason=
@@ -16,7 +17,7 @@
 //   2. then through WeKan's REST API as the password-less admin account staffauth-lockbot (PUT /api/users/:id
 //      {action: disableLogin}, the same change made inside WeKan). A write made inside WeKan makes its
 //      observers re-read at once, so an open browser tab is closed within about 2 s
-//      (METEOR_POLLING_THROTTLE_MS) instead of at WeKan's next poll (METEOR_POLLING_INTERVAL_MS, 30 s).
+//      (METEOR_POLLING_THROTTLE_MS) instead of at WeKan's next poll (METEOR_POLLING_INTERVAL_MS, 10 s).
 //      If this step fails the lock from step 1 stands and the tab closes at that next poll.
 // Sign-out (operator 2026-11-11: logging out of Staff-Auth must sign people out of the apps too): every few seconds
 // the Staff-Auth access token WeKan stored at the person's last sign-in (services.oidc.accessToken; the Hydra client
@@ -24,8 +25,26 @@
 // reports inactive (Staff-Auth revoked the person's grants: logout, role change, deactivation; or it expired), twice
 // 0.5 s apart, ends that account's WeKan sessions: resume tokens cleared, account NOT disabled, conditional on the
 // stored token being unchanged (a fresh sign-in in between wins). An account with sessions but no stored token (from
-// before WeKan used Staff-Auth) is signed out too. WeKan then sends the person to Staff-Auth to sign in again. Any
-// Hydra error (or a non-200 answer) changes nothing. Open tabs close at WeKan's next poll.
+// before WeKan used Staff-Auth) is signed out too. The person signs in again from the Staff-Auth panel or WeKan's
+// sign-in button. Any Hydra error (or a non-200 answer) changes nothing. Open tabs close at WeKan's next poll.
+// Staff team (operator 2026-12-14: "TheMonsterEric and other staff like them should have the same general permissions
+// as SKBotNL on wekan"): SKBotNL works on the boards shared with the WeKan team TRUEOG_WEKAN_AUTHWATCH_TEAM ("TrueOG
+// Developers"). WeKan shows a team's boards to its members but lets only board members edit them. So every 10 s a
+// linked, unlocked account whose Staff-Auth account is active with a role in TRUEOG_WEKAN_AUTHWATCH_TEAM_ROLES
+// (ADMIN,DEVELOPER: the Staff-Auth roles that may use Gitea) is put in that team and gets the board memberships the
+// team gives, by WeKan's own rules (models/lib/groupBoardMembership.js, #4178): on every unarchived board shared with
+// the team (templates excepted) a new entry with grantedBy ["team:<id>"], or that grant added to (and reactivating) an
+// entry that came from a team; a direct entry (invitation, a board admin's choice) is never touched, nor an entry
+// somebody switched off while it still had this grant (WeKan's REST removal does that). If this service put
+// the account in the team (recorded as trueogTeamSync.teamId) and the account no longer qualifies (other role,
+// deactivated, deleted, locked), it takes that back the same way WeKan does when someone leaves a team: the grant goes
+// from every entry that has it (deactivated when no grant is left; a board admin stays, as a direct member), then the
+// team. Team membership given by hand is never taken away. Two reads of Staff-Auth must agree first; an account whose
+// role reads as malformed is left as it is; more than MAX_LOCKS take-backs in one pass are refused and alerted, like
+// mass locks. A team recorded under another id than the configured team's is taken back before anything is given.
+// Unlike WeKan's own team change, these writes go straight to the database: WeKan's board hooks do not run, so a
+// deactivated member keeps their card memberships, assignments and watches (they can no longer act on the board) and
+// no "removed from board" activity is written.
 // An account this service locked is unlocked (loginDisabled=false, reason removed, inactivity clock
 // restarted as WeKan's own re-enable does) once its Staff-Auth account is active again; the person then
 // signs in again. Nothing is ever deleted.
@@ -79,6 +98,9 @@ export function settings(env = process.env) {
     exempt: (env.TRUEOG_WEKAN_AUTHWATCH_EXEMPT ?? '')
       .split(/[\s,]+/).filter(Boolean).map(x => x.toLowerCase()),
     intervalMs: Number(env.TRUEOG_WEKAN_AUTHWATCH_INTERVAL_MS || 1000),
+    team: env.TRUEOG_WEKAN_AUTHWATCH_TEAM || 'TrueOG Developers',
+    teamRoles: (env.TRUEOG_WEKAN_AUTHWATCH_TEAM_ROLES ?? 'ADMIN,DEVELOPER').split(/[\s,]+/).filter(Boolean),
+    teamEveryMs: Number(env.TRUEOG_WEKAN_AUTHWATCH_TEAM_MS || 10000),
     confirmMs: Number(env.TRUEOG_WEKAN_AUTHWATCH_CONFIRM_MS || 500),
     maxLocks: 2,
   };
@@ -111,11 +133,12 @@ export function wekanVersion(wekanHome) {
 const bundleRequire = (wekanHome, dir) => createRequire(path.join(wekanHome, 'current/bundle/programs/server/npm/node_modules/meteor', dir, 'index.js'));
 export const loadMongo = wekanHome => bundleRequire(wekanHome, 'npm-mongo/node_modules')('mongodb');
 
-// Staff-Auth's accounts: Map(uuid -> active). Throws on any problem, including an empty table.
-export function readStaffViaPsql(s) {
+// Staff-Auth's accounts: Map(uuid -> active); with roles, also .roles: Map(uuid -> role or null when malformed).
+// Throws on any problem, including an empty table.
+export function readStaffViaPsql(s, withRoles = false) {
   return new Promise((resolve, reject) => {
     const child = spawn(s.psql, ['-X', '-q', '-A', '-t', '-F', '\t', '-v', 'ON_ERROR_STOP=1', '-d', s.pgConninfo,
-      '-c', 'select uuid, deactivated from users'], {
+      '-c', withRoles ? 'select uuid, deactivated, role from users' : 'select uuid, deactivated from users'], {
       env: { PATH: '/usr/bin:/bin', PGPASSFILE: s.pgpass, PGCONNECT_TIMEOUT: '3', LC_ALL: 'C' },
       stdio: ['ignore', 'pipe', 'pipe'], timeout: 10000,
     });
@@ -125,20 +148,25 @@ export function readStaffViaPsql(s) {
     child.on('error', e => reject(new Error('psql could not run (' + e.code + ')')));
     child.on('close', code => {
       if (code !== 0) return reject(new Error('psql exit ' + code + ': ' + clean(err)));
-      try { resolve(parseStaff(out)); } catch (e) { reject(e); }
+      try { resolve(parseStaff(out, withRoles)); } catch (e) { reject(e); }
     });
   });
 }
 
-export function parseStaff(out) {
+const ROLE = /^[A-Z][A-Z_]{0,31}$/;
+
+export function parseStaff(out, withRoles = false) {
   const staff = new Map();
+  if (withRoles) staff.roles = new Map();
   for (const line of out.split('\n')) {
     if (!line) continue;
-    const [uuid, deactivated, extra] = line.split('\t');
-    if (extra !== undefined || !UUID.test(uuid) || !['t', 'f'].includes(deactivated)) {
+    const cols = line.split('\t');
+    const [uuid, deactivated] = cols;
+    if (cols.length !== (withRoles ? 3 : 2) || !UUID.test(uuid) || !['t', 'f'].includes(deactivated)) {
       throw new Error('unexpected Staff-Auth row');
     }
     staff.set(uuid, deactivated === 'f');
+    if (withRoles) staff.roles.set(uuid, ROLE.test(cols[2]) ? cols[2] : null);
   }
   if (!staff.size) throw new Error('Staff-Auth has no users (refusing to judge)');
   return staff;
@@ -286,6 +314,160 @@ export async function runSignOutPass(ctx) {
   return { signedOut, candidates: confirmed };
 }
 
+// --- staff team: Staff-Auth Admins and Developers work on the team's WeKan boards (see the header) ------------
+const TEAM_PROJECTION = { username: 1, loginDisabled: 1, teams: 1, trueogTeamSync: 1, 'services.oidc.id': 1 };
+const TEMPLATES = ['template-board', 'template-container'];
+const ROLE_FLAGS_OFF = { isAdmin: false, isNoComments: false, isCommentOnly: false, isWorker: false,
+  isNormalAssignedOnly: false, isCommentAssignedOnly: false, isReadOnly: false, isReadAssignedOnly: false };
+export const grantOf = teamId => `team:${teamId}`;
+const groupDerived = m => !!m && Array.isArray(m.grantedBy);
+
+// WeKan 13.06's planGain / planLoss / updateFor (models/lib/groupBoardMembership.js). One difference: WeKan runs
+// planGain only when someone joins a team, this service every 10 s, so an entry that still has the grant but is
+// switched off (WeKan's REST member removal) is a removal to respect, not to undo.
+export function planGain(members, userId, grant) {
+  const list = Array.isArray(members) ? members : [];
+  const index = list.findIndex(m => m && m.userId === userId);
+  if (index < 0) return { action: 'push', entry: { userId, isActive: true, ...ROLE_FLAGS_OFF, grantedBy: [grant] } };
+  const m = list[index];
+  if (!groupDerived(m) || m.grantedBy.includes(grant)) return { action: 'none' };  // active, or switched off by someone
+  return { action: 'addGrant', index };
+}
+export function planLoss(members, userId, grant) {
+  const list = Array.isArray(members) ? members : [];
+  const index = list.findIndex(m => m && m.userId === userId);
+  if (index < 0) return { action: 'none' };
+  const m = list[index];
+  if (!groupDerived(m) || !m.grantedBy.includes(grant)) return { action: 'none' };
+  if (m.grantedBy.some(g => g !== grant)) return { action: 'pullGrant', index };
+  return { action: m.isAdmin === true ? 'makeDirect' : 'deactivate', index };
+}
+function updateFor(plan, grant) {
+  const at = f => `members.${plan.index}.${f}`;
+  switch (plan.action) {
+    case 'push': return { $push: { members: plan.entry } };
+    case 'addGrant': return { $set: { [at('isActive')]: true }, $addToSet: { [at('grantedBy')]: grant } };
+    case 'pullGrant': return { $pull: { [at('grantedBy')]: grant } };
+    case 'deactivate': return { $set: { [at('isActive')]: false, [at('grantedBy')]: [] } };
+    case 'makeDirect': return { $unset: { [at('grantedBy')]: '' } };
+    default: return null;
+  }
+}
+// The write for one plan: a push only if the user is still absent, an indexed change only if that entry is still
+// theirs and still in the state planned for (a board admin may have just made it direct)
+async function applyPlan(boards, boardId, userId, plan, grant) {
+  const update = updateFor(plan, grant);
+  if (!update) return false;
+  const at = f => `members.${plan.index}.${f}`;
+  const selector = plan.action === 'push' ? { _id: boardId, 'members.userId': { $ne: userId } }
+    : plan.action === 'addGrant' ? { _id: boardId, [at('userId')]: userId, [at('grantedBy')]: { $exists: true, $ne: grant } }
+    : { _id: boardId, [at('userId')]: userId, [at('grantedBy')]: grant };
+  return (await boards.updateOne(selector, update)).modifiedCount === 1;
+}
+
+// 'yes' | 'no' | null (role unreadable: leave the account as it is)
+function teamDecision(u, staff, s) {
+  const sub = subOf(u);
+  if (u.loginDisabled === true || staff.get(sub) !== true) return 'no';
+  const role = staff.roles.get(sub);
+  if (role === null) return null;
+  return s.teamRoles.includes(role) ? 'yes' : 'no';
+}
+
+// What one team pass would change, from two reads of Staff-Auth: give only when both say yes, take back only when
+// both say no. teamBoards: unarchived non-template boards actively shared with the configured team ([] if missing).
+export function decideTeam(users, team, teamBoards, staff, staffAgain, s) {
+  const give = [], takeBack = [];
+  for (const u of users.filter(subOf)) {
+    const d1 = teamDecision(u, staff, s), d2 = teamDecision(u, staffAgain, s);
+    const recorded = u.trueogTeamSync?.teamId;
+    if (d1 === 'yes' && d2 === 'yes' && team && typeof recorded === 'string' && recorded && recorded !== team._id) {
+      takeBack.push({ u, teamId: recorded });  // the configured team changed: the old one goes first
+    } else if (d1 === 'yes' && d2 === 'yes' && team) {
+      const join = !(u.teams || []).some(t => t && t.teamId === team._id);
+      const grant = grantOf(team._id);
+      const boards = teamBoards.map(b => ({ board: b, plan: planGain(b.members, u._id, grant) })).filter(x => x.plan.action !== 'none');
+      if (join || boards.length) give.push({ u, join, boards });
+    } else if (d1 === 'no' && d2 === 'no' && typeof recorded === 'string' && recorded) {
+      takeBack.push({ u, teamId: recorded });
+    }
+  }
+  return { give, takeBack };
+}
+
+// Team first, so WeKan's own setBoardTeams also counts the person for boards shared from now on.
+export async function giveTeam(users, boards, team, g) {
+  const done = [];
+  if (g.join) {
+    const r = await users.updateOne({ _id: g.u._id, 'services.oidc.id': g.u.services.oidc.id, 'teams.teamId': { $ne: team._id } },
+      { $push: { teams: { teamId: team._id, teamDisplayName: team.teamDisplayName } }, $set: { trueogTeamSync: { teamId: team._id } } });
+    if (r.modifiedCount === 1) done.push(`team "${team.teamDisplayName}"`);
+  }
+  for (const { board, plan } of g.boards) {
+    if (await applyPlan(boards, board._id, g.u._id, plan, grantOf(team._id))) done.push(`board "${board.title}"`);
+  }
+  return done;
+}
+
+// Boards first, then the team and the record, so an interrupted take-back is finished by the next pass.
+export async function takeBackTeam(users, boards, t) {
+  const done = [], grant = grantOf(t.teamId);
+  for (const b of await boards.find({ members: { $elemMatch: { userId: t.u._id, grantedBy: grant } } }, { projection: { title: 1, members: 1 } }).toArray()) {
+    if (await applyPlan(boards, b._id, t.u._id, planLoss(b.members, t.u._id, grant), grant)) done.push(`board "${b.title}"`);
+  }
+  const r = await users.updateOne({ _id: t.u._id, 'trueogTeamSync.teamId': t.teamId }, { $pull: { teams: { teamId: t.teamId } }, $unset: { trueogTeamSync: '' } });
+  if (r.modifiedCount === 1) done.push('team');
+  return done;
+}
+
+// One team pass. ctx as runPass, plus teams and boards (WeKan's collections) and readStaffRoles().
+export async function runTeamPass(ctx) {
+  const { users, s } = ctx;
+  const read = async () => {
+    const team = await ctx.teams.findOne({ teamDisplayName: s.team });
+    const teamBoards = team ? await ctx.boards.find({ archived: { $ne: true }, type: { $nin: TEMPLATES },
+      teams: { $elemMatch: { teamId: team._id, isActive: true } } }, { projection: { title: 1, members: 1 } }).toArray() : [];
+    return [team, teamBoards, await users.find({ 'services.oidc.id': { $exists: true } }, { projection: TEAM_PROJECTION }).toArray()];
+  };
+  const staff = await ctx.readStaffRoles();
+  let [team, teamBoards, linked] = await read();
+  if (!team) {
+    const holders = linked.filter(u => u.trueogTeamSync?.teamId).length;
+    if (holders) ctx.alert(`WeKan team "${s.team}" not found while ${holders} accounts hold a team this service gave: ` +
+      'taking back continues by the recorded team id; nothing is given until the team exists again', 'team');
+    else ctx.note('team', `WeKan team "${s.team}" not found: staff team access not managed`);
+  }
+  let d = decideTeam(linked, team, teamBoards, staff, staff, s);
+  if (!d.give.length && !d.takeBack.length) return { ...d, done: [] };
+  await sleep(s.confirmMs);
+  const staffAgain = await ctx.readStaffRoles();
+  [team, teamBoards, linked] = await read();
+  d = decideTeam(linked, team, teamBoards, staff, staffAgain, s);
+  const done = [];
+  if ((d.give.length || d.takeBack.length) && !REVIEWED_WEKAN.includes(ctx.version)) {
+    ctx.note('unreviewed-team', `WeKan ${ctx.version} is not in REVIEWED_WEKAN: watching only (team access would change for ` +
+      `${d.give.length + d.takeBack.length} accounts)`);
+    return { ...d, done };
+  }
+  if (!ctx.write) return { ...d, done };
+  if (d.takeBack.length > s.maxLocks && !(ctx.allowMass && ctx.allowMass())) {
+    ctx.alert(`NOT taking the team back from ${d.takeBack.length} accounts at once (limit ${s.maxLocks}): looks like a ` +
+      `restore or a broken read. Check by hand; if it is real, create ${s.massLockFile} (and remove it afterwards)`, 'team-mass');
+    d.refusedTakeBack = d.takeBack.length;
+    d.takeBack = [];
+  }
+  for (const g of d.give) {
+    const r = await giveTeam(users, ctx.boards, team, g);
+    if (r.length) { log(`gave WeKan account ${g.u.username} (${subOf(g.u)}) ${r.join(', ')}: Staff-Auth role in ${s.teamRoles}`); done.push(['give', g.u.username, r]); }
+  }
+  for (const t of d.takeBack) {
+    const r = await takeBackTeam(users, ctx.boards, t);
+    log(`took back from WeKan account ${t.u.username} (${subOf(t.u)}) the team this service gave: ${r.join(', ') || 'nothing left'}`);
+    done.push(['takeBack', t.u.username, r]);
+  }
+  return { ...d, done };
+}
+
 // --- staffauth-lockbot: a WeKan administrator with no password ------------------------------------------
 // It cannot sign in anywhere. The service gives it a login token by writing the token's hash straight into
 // the account (as Meteor itself stores them) and keeps the token in memory only; a new one replaces the old
@@ -372,6 +554,7 @@ async function main() {
   const client = new MongoClient(mongoUrl(s.envFile), { serverSelectionTimeoutMS: 5000 });
   await client.connect();
   const users = client.db().collection('users');
+  const teams = client.db().collection('team'), boards = client.db().collection('boards');
   const rest = makeRestClient(s, () => mintBotToken(users));
 
   if (args[0] === '--provision-bot') {
@@ -399,8 +582,9 @@ async function main() {
   let nudgeOn = false;
   try { await rest.verify(); nudgeOn = true; } catch (e) { note('bot', `WeKan API nudge unavailable (${clean(e)}): open sessions close at WeKan's next poll`); }
   const ctx = {
-    users, s, write: !check, note, alert, version: wekanVersion(s.wekanHome),
+    users, teams, boards, s, write: !check, note, alert, version: wekanVersion(s.wekanHome),
     readStaff: () => readStaffViaPsql(s),
+    readStaffRoles: () => readStaffViaPsql(s, true),
     nudge: id => rest.disableLogin(id),
     allowMass: () => fs.existsSync(s.massLockFile),
     isActive: token => introspect(s, token),
@@ -408,9 +592,13 @@ async function main() {
 
   if (check) {
     let refusedMsg = null;
-    ctx.alert = m => { refusedMsg = m; };
+    const teamAlerts = [];
+    ctx.alert = (m, key = 'refused') => { if (key === 'refused') refusedMsg = m; else teamAlerts.push(m); };
     const r = await runPass(ctx);
     const so = await runSignOutPass(ctx);
+    // The team pass never decides whether the service may be installed: it is reported only
+    let tp = { give: [], takeBack: [] }, teamError = null;
+    try { tp = await runTeamPass(ctx); } catch (e) { teamError = clean(e); }
     const exemptNames = (await users.find({ 'services.oidc.id': { $exists: true } }, { projection: PROJECTION }).toArray())
       .filter(u => s.exempt.includes(subOf(u))).map(u => u.username);
     await users.updateOne(BOT_FILTER, { $set: { 'services.resume.loginTokens': [] } });
@@ -418,6 +606,8 @@ async function main() {
       `${r.linked} linked accounts, exempt [${exemptNames}], would lock [${r.lock.map(u => u.username)}], unlock [${r.unlock.map(u => u.username)}]` +
       (refusedMsg ? `, refused: ${r.refused}` : '') + (r.exemptHits.length ? `, exempt and inactive: [${r.exemptHits.map(u => u.username)}]` : '') +
       (ctx.allowMass() ? ', MASS-LOCK GUARD OFF' : '') + `, would sign out [${so.candidates.map(c => c.u.username)}]` +
+      `, team "${s.team}": ` + (teamError ? `ERROR ${teamError}` : `would give [${tp.give.map(g => g.u.username)}], take back [${tp.takeBack.map(t => t.u.username)}]`) +
+      (teamAlerts.length ? ` (team alert: ${teamAlerts.join('; ')})` : '') +
       `, API: ${nudgeOn ? 'bot signs in' : 'bot UNAVAILABLE'}`);
     await client.close();
     console.log('WEKAN_AUTHWATCH_CHECK_OK');
@@ -430,13 +620,18 @@ async function main() {
   const own = createHash('sha256').update(fs.readFileSync(fileURLToPath(import.meta.url))).digest('hex').slice(0, 16);
   log(`started version=${own} : WeKan ${ctx.version}${REVIEWED_WEKAN.includes(ctx.version) ? '' : ' (not reviewed: watch only)'}, ` +
     `exempt [${s.exempt}], API nudge ${nudgeOn ? 'on' : 'OFF'}`);
-  let backoff = 0, lastLinked = -1, lastSignOut = 0;
+  let backoff = 0, lastLinked = -1, lastSignOut = 0, lastTeam = 0;
   while (!stopping) {
     try {
       ctx.version = wekanVersion(s.wekanHome);
       if (Date.now() - lastSignOut >= s.signOutEveryMs) { lastSignOut = Date.now(); await runSignOutPass(ctx); }
       if (ctx.allowMass()) alert(`${s.massLockFile} exists: the mass-lock guard is OFF; remove the file when done`, 'massfile');
       const r = await runPass(ctx);
+      if (Date.now() - lastTeam >= s.teamEveryMs) {
+        lastTeam = Date.now();
+        // Its own failures must not hold up locking and signing out
+        try { await runTeamPass(ctx); seen.delete('team-error'); } catch (e) { note('team-error', `team pass failed (retried in 10 s): ${clean(e)}`); }
+      }
       if (r.linked !== lastLinked) { log(`watching ${r.linked} linked WeKan accounts`); lastLinked = r.linked; }
       for (const u of r.exemptHits) note('exempt:' + subOf(u), `exempt account ${u.username}: its Staff-Auth account is deactivated or deleted; not locked`);
       if (!r.refused) lastAlert.delete('refused');
