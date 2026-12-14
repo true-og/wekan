@@ -10,7 +10,7 @@ a secret: values that are secret on the server appear as `<placeholders>`. The w
 | `wekan.env.example` | `/opt/wekan/wekan.env` | Environment, sourced by the OpenRC script. Secrets replaced. |
 | `openrc/wekan.initd`, `openrc/wekan.confd` | `/etc/init.d/wekan`, `/etc/conf.d/wekan` | Service; `node=` picks the Node version (26 since WeKan 13.06). |
 | `nginx/wekan.conf` | `/etc/nginx/sites-available/wekan.conf` | Reverse proxy; injects the sign-in-page style and script (below). |
-| `nginx/trueog-signed-out.js` | `/var/www/trueog-wekan/signed-out.js` (served at `/trueog-signed-out.js`) | The "Signed out of Staff-Auth" message (below). |
+| `nginx/trueog-signed-out.js` | `/var/www/trueog-wekan/signed-out.js` (served at `/trueog-signed-out.js`) | Sign-in on request from the Staff-Auth panel and the "Signed out of Staff-Auth" message (below). |
 | `authwatch/` | `/usr/local/sbin/trueog-wekan-authwatch.mjs`, `/etc/init.d/trueog-wekan-authwatch`, `/etc/logrotate.d/` | Locks and signs out WeKan accounts when their Staff-Auth sign-in ends. Installed by `install-wekan-authwatch.sh`; tests in `trueog-wekan-authwatch-test.mjs`. |
 | `upgrade/` | `/home/system/gitea-upgrade` | `upgrade-wekan.sh` (step-by-step upgrades with verified backups) and its helpers; `wekan-patch-13.06.py` applies TrueOG's patches to the compiled release. |
 
@@ -22,9 +22,12 @@ a secret: values that are secret on the server appear as `<placeholders>`. The w
   account may sign in; the first sign-in creates the WeKan account (named after the Minecraft name).
 - **No passwords.** `PASSWORD_LOGIN_ENABLED=false` hides the form; no account has a stored password, so the server
   refuses password logins too. Registration and "forgot password" are disabled in the Admin Panel.
-- **Straight to Staff-Auth.** `OIDC_REDIRECTION_ENABLED=true`: a signed-out visit goes to Staff-Auth (one automatic
-  try per browser tab). WeKan only redirects after its own sign-in page has drawn, so nginx injects a style that keeps
-  that page (`.auth-layout`) invisible for 3 seconds; if the redirect did not happen, the button appears.
+- **Signed in only on request** (since 2026-12-07; operator: signed in to an app only when opened from the Staff-Auth
+  panel, so being signed in to Staff-Auth does not open sessions everywhere). `OIDC_REDIRECTION_ENABLED=false`: a
+  signed-out visit shows the sign-in page with the "Sign in with Staff-Auth" button. The panel's WeKan card opens
+  `/?trueog-sign-in`; `/trueog-signed-out.js` then starts the Staff-Auth sign-in unless the browser already has a WeKan
+  session, while nginx's injected style keeps the sign-in page (`.auth-layout`) hidden for up to 3 seconds. From
+  2026-11-11 to 12-06 every signed-out visit went to Staff-Auth automatically.
 - **Sign Out signs out everywhere** (since 2026-11-18). `OAUTH2_LOGOUT_ENDPOINT=/oauth2/sessions/logout`: WeKan's
   Sign Out (also deleting your own account) ends the WeKan session, then sends the browser to Staff-Auth's logout,
   like Gitea's Sign Out. Staff-Auth then signs the person out of itself and every app and shows "Logged out".
@@ -40,7 +43,9 @@ a secret: values that are secret on the server appear as `<placeholders>`. The w
   back in without Staff-Auth, so the server refuses passkey sign-in and adding passkeys (`server/passkeys.js`
   `PASSKEYS_DISABLED`; listing and removing stay), and the injected style hides the button and the Passkeys menu item.
 - **Real client addresses.** `HTTP_FORWARDED_COUNT=1`: nginx resolves the visitor from Cloudflare's
-  `CF-Connecting-IP` and appends it as the last `X-Forwarded-For` entry; WeKan listens on 127.0.0.1 only.
+  `CF-Connecting-IP` and sets `X-Forwarded-For` to exactly that address (one entry: Meteor's cookie endpoints and DDP
+  use the header only when it has exactly `HTTP_FORWARDED_COUNT` entries; appending, as before 2026-12-07, made every
+  visitor share one rate-limit bucket); WeKan listens on 127.0.0.1 only.
 - **Patches** (`upgrade/wekan-patch-13.06.py`, same changes as this fork's source): `setBoardTeams` (members of a
   board's teams become board members server-side), `oidcSignup` (accounts created by the OIDC service need no
   invitation code although registration is disabled; `server/models/users.js`) and `noPasskey*` (passkeys refused;
