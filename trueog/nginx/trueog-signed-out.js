@@ -62,16 +62,19 @@
   } catch (e) { /* old browser: a plain visit */ }
   if (Number(get("sessionStorage", SIGNING_IN)) > Date.now() - 600000) document.documentElement.classList.add("trueog-sign-in");
 
+  // WeKan keeps its sign-in page up for a moment after signing in: it stays hidden until it is gone (at most 3 s)
   function signInDone() {
     signInRequested = false;
     del("sessionStorage", SIGNING_IN);
-    document.documentElement.classList.remove("trueog-sign-in");
+    if (!document.querySelector(".auth-layout")) document.documentElement.classList.remove("trueog-sign-in");
   }
 
   // What WeKan's own "Sign in with Staff-Auth" button does
   function signIn() {
     var m = meteor();
     set("sessionStorage", SIGNING_IN, String(Date.now()));
+    // Meteor returns to the current address: from the sign-in page, come back to the boards instead
+    if (location.pathname === "/sign-in") history.replaceState(history.state, "", "/");
     if (m && typeof m.loginWithOidc === "function") m.loginWithOidc({ loginStyle: "redirect" });
     else location.assign("/sign-in");
   }

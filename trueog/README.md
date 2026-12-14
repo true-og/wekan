@@ -27,8 +27,10 @@ a secret: values that are secret on the server appear as `<placeholders>`. The w
   panel, so being signed in to Staff-Auth does not open sessions everywhere). `OIDC_REDIRECTION_ENABLED=false`: a
   signed-out visit shows the sign-in page with the "Sign in with Staff-Auth" button. The panel's WeKan card opens
   `/?trueog-sign-in`; `/trueog-signed-out.js` then starts the Staff-Auth sign-in unless the browser already has a WeKan
-  session, while nginx's injected style keeps the sign-in page (`.auth-layout`) hidden for up to 3 seconds. From
-  2026-11-11 to 12-06 every signed-out visit went to Staff-Auth automatically.
+  session, while nginx's injected style keeps the sign-in page (`.auth-layout`) hidden for up to 3 seconds. The
+  sign-in returns to the boards (`/`, not `/sign-in`) and the sign-in page stays hidden until WeKan leaves it (since
+  2026-12-14: it flashed for a moment on the way back). From 2026-11-11 to 12-06 every signed-out visit went to
+  Staff-Auth automatically.
 - **Sign Out signs out everywhere** (since 2026-11-18). `OAUTH2_LOGOUT_ENDPOINT=/oauth2/sessions/logout`: WeKan's
   Sign Out (also deleting your own account) ends the WeKan session, then sends the browser to Staff-Auth's logout,
   like Gitea's Sign Out. Staff-Auth then signs the person out of itself and every app and shows "Logged out".
