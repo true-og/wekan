@@ -62,11 +62,12 @@ a secret: values that are secret on the server appear as `<placeholders>`. The w
   permissions as SKBotNL on wekan", then "Moderators should be able to edit the main kanban board but not Helpers").
   `TRUEOG_WEKAN_AUTHWATCH_TEAMS` gives each WeKan team its Staff-Auth roles; by default "TrueOG Developers" (ADMIN,
   DEVELOPER: the roles that may use Gitea; DiamondBank-OG is shared with it) and "TrueOG Moderators" (ADMIN, DEVELOPER,
-  MODERATOR; the main board "Kanban" is shared with it). Every 10 s `trueog-wekan-authwatch` puts each linked, unlocked
-  account with one of a team's roles in that team and gives it the board memberships the team gives, by WeKan's own
-  rules (#4178, `grantedBy: ["team:<id>"]`; WeKan lets only board members edit; unarchived boards, templates
-  excepted). To give a team another board, share the board with the team in WeKan, or run
-  `authwatch/wekan-share-board-with-team.mjs "<team>" "<board title>"` as system (it also creates a missing team).
+  MODERATOR; the main board "Kanban" and DiamondBank-OG are shared with it, so Helpers edit neither). Every 10 s
+  `trueog-wekan-authwatch` puts each linked, unlocked account with one of a team's roles in that team and gives it the
+  board memberships the team gives, by WeKan's own rules (#4178, `grantedBy: ["team:<id>"]`; WeKan lets only board
+  members edit; unarchived boards, templates excepted). To give a team another board, share the board with the team in
+  WeKan, or run `authwatch/wekan-share-board-with-team.mjs "<team>" "<board title>"` as system (it also creates a
+  missing team).
   If the service put the account in a team (`trueogTeamSync.teams`; before 2026-12-14 `trueogTeamSync.teamId`), it
   takes the team back on demotion, deactivation, deletion or lock, the way WeKan does when
   someone leaves a team (team-derived entries lose the grant; a board admin stays as a direct member; more than two
